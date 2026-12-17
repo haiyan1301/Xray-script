@@ -416,6 +416,10 @@ function validate_path_rules() {
         _PATH_ERROR='char'
         return 1
     fi
+    if [[ "${path}" =~ (^|/)\.{1,2}(/|$) ]]; then
+        _PATH_ERROR='dot_segment'
+        return 1
+    fi
     if [[ "${path}" =~ // ]]; then
         _PATH_ERROR='double_slash'
         return 1
@@ -437,6 +441,7 @@ function path_error_key() {
     slash) printf 'slash_error\n' ;;
     space) printf 'space_error\n' ;;
     length) printf 'length_error\n' ;;
+    dot_segment) printf 'dot_segment_error\n' ;;
     double_slash) printf 'double_slash_error\n' ;;
     *) printf 'char_error\n' ;;
     esac
@@ -448,4 +453,9 @@ function path_error_key() {
 # separately.
 function validate_xhttp_path() {
     validate_path_rules "${1:-}" 'yes' 'yes'
+}
+
+# Protect Nginx's hidden-file and ACME locations. /v1.2/ remains valid.
+function validate_nginx_xhttp_path() {
+    validate_xhttp_path "${1:-}" && [[ "${1:-}" != *'/.'* ]]
 }

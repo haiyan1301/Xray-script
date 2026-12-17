@@ -90,6 +90,13 @@ function get_cdn_backend() {
     normalize_cdn_backend "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnBackend // ""')"
 }
 
+function validate_cdn_split_mode() {
+    if [[ -n "$1" && "${2,,}" == 'stream-one' ]]; then
+        log_error "$(t ".${CUR_FILE}.cdn_split.mode_invalid")" >&2
+        return 1
+    fi
+}
+
 function validate_cdn_split_domains() {
     local uplink downlink
     uplink="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
@@ -601,11 +608,39 @@ function normalize_and_validate_xray_state() {
     fi
 }
 
+# A confirmed uninstall must restore typed defaults. Recursive zeroing leaves
+# an invalid routing snapshot, empty relay mode, zero ports and empty nodes.
+function purged_xray_state() {
+    jq -e --slurpfile defaults "${PROJECT_ROOT}/config.json" '
+        if ($defaults | length) == 1 and ($defaults[0].xray | type) == "object" and
+           $defaults[0].xray.version == "" and $defaults[0].xray.relay.mode == "off" and
+           $defaults[0].xray.runtimeRoutingSnapshot == null then
+            .xray = $defaults[0].xray
+        else error("Missing default Xray state") end
+    ' <<<"${SCRIPT_CONFIG}"
+}
+
+function migrate_legacy_xray_purge() {
+    # Only accept the exact old purge shape, with no surviving runtime or
+    # binary. Never turn a lost runtime with a real snapshot into a fresh install.
+    [[ ! -e "${XRAY_BIN_PATH}" && ! -L "${XRAY_BIN_PATH}" &&
+        ! -e "${XRAY_CONFIG_PATH}" && ! -L "${XRAY_CONFIG_PATH}" ]] || return 0
+    if jq -e '.xray |
+        .tag == "" and .version == "" and .port == 0 and
+        .runtimeRoutingSnapshot == {version:0,sha256:""} and
+        .relay.mode == "" and .relay.active == "" and
+        all(.. | scalars; . == "" or . == 0 or . == false)
+    ' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        SCRIPT_CONFIG="$(purged_xray_state)" || return 1
+    fi
+}
+
 # Compare only deterministic generations of trusted script state. The legacy
 # flag reproduces sniffing before routeOnly preservation was introduced.
 function runtime_guard_expected_runtime() (
     SCRIPT_CONFIG="$1"
     _XRAY_LEGACY_SNIFFING="${2:-0}"
+    _XRAY_LEGACY_RULE_ORDER="${3:-0}"
     _XRAY_GENERATE_ONLY=1
     _XRAY_RUNTIME_GUARD_DRY_RUN=1
     # Never infer expected WARP addresses from the runtime being audited.
@@ -630,18 +665,19 @@ function runtime_guard_preflight() {
             runtime_guard_error 'cannot reconstruct the legacy routing baseline / 无法重建旧版路由基准'
             return 1
         }
-        # Older clean runtimes used destination-replacing sniffing. Accept an
-        # exact generation of that previous behavior as a migration baseline,
-        # then the real candidate upgrades sniffing to routeOnly. No arbitrary
-        # runtime value is copied into either expected generation.
-        local actual_snapshot='' expected_snapshot='' legacy_expected=''
+        # Allow only exact older generator outputs. Never import rules from
+        # the live file. Both sniffing variants predate block-first ordering.
+        local actual_snapshot='' expected_snapshot='' legacy_expected='' variant
         actual_snapshot="$(runtime_routing_snapshot "$(cat -- "${XRAY_CONFIG_PATH}")")" || actual_snapshot=''
         expected_snapshot="$(runtime_routing_snapshot "${expected}")" || return 1
         if [[ -n "${actual_snapshot}" && "${actual_snapshot}" != "${expected_snapshot}" ]]; then
-            legacy_expected="$(runtime_guard_expected_runtime "${old_state}" 1)" || return 1
-            if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
-                expected="${legacy_expected}"
-            fi
+            for variant in 0 1; do
+                legacy_expected="$(runtime_guard_expected_runtime "${old_state}" "${variant}" 1)" || return 1
+                if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
+                    expected="${legacy_expected}"
+                    break
+                fi
+            done
         fi
     fi
     runtime_guard_begin "${SCRIPT_CONFIG}" "${expected}"
@@ -653,9 +689,16 @@ function apply_xray_state_transaction() {
     local candidate_script_config new_firewall_rules rule rollback_script_config
     local failed_firewall_rules='[]'
     runtime_guard_preflight || return 1
+    local -a restart_args=()
+    local active=0 enabled=0
+    if [[ "${3:-}" == refresh ]]; then
+        systemctl -q is-active xray && active=1
+        systemctl -q is-enabled xray && enabled=1
+        restart_args=(refresh "${active}" "${enabled}")
+    fi
     local _XRAY_TRANSACTION_ACTIVE=1 _XRAY_TRANSACTION_COMMITTED=0
 
-    if handler_xray_config 1 && handler_restart; then
+    if handler_xray_config 1 && handler_restart "${restart_args[@]}"; then
         return 0
     fi
 
@@ -692,7 +735,7 @@ function apply_xray_state_transaction() {
     SCRIPT_CONFIG="${rollback_script_config}"
     XRAY_CONFIG="${previous_xray_config}"
     if ! commit_xray_and_script_config "${previous_xray_config}" "${rollback_script_config}" ||
-        ! handler_restart; then
+        ! handler_restart "${restart_args[@]}"; then
         echo 'Xray state rollback failed.' >&2
     fi
     return 1
@@ -969,21 +1012,51 @@ function field_hook_dns() { exec_check_dns "${FIELD_VALUE}"; }
 function field_hook_default_Y() { FIELD_VALUE="${FIELD_VALUE:-Y}"; }
 function field_hook_default_N() { FIELD_VALUE="${FIELD_VALUE:-N}"; }
 
+# The container publishes TCP only. A UDP-only node may share its number.
+function validate_warp_port_choice() {
+    local port="$1" tag="${2:-}"
+    [[ "${port}" == 40001 ]] || return 0
+    [[ -n "${tag}" ]] || tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    if [[ "${tag,,}" != 'mkcp' && "${tag,,}" != 'hy2' ]] &&
+        jq -e '(.xray.warp | tonumber?) == 1' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        log_error "$(t ".${CUR_FILE}.warp.port_conflict")" >&2
+        return 1
+    fi
+}
+
+# Check actual listeners in both directions, including multi, LAN and reverse
+# inbounds. The WARP outbound itself is a client, not a competing listener.
+function validate_warp_listeners() {
+    if ! jq -e '(.inbounds | type) == "array" and
+        all(.inbounds[];
+            (.port | tostring) != "40001" or
+            ((.streamSettings.network // "raw") | IN("kcp", "hysteria", "hysteria2")) or
+            (.settings.network // "") == "udp" or
+            ((.listen // "0.0.0.0") | IN("0.0.0.0", "::", "[::]", "localhost", "127.0.0.1", "") | not)
+        )' <<<"$1" >/dev/null; then
+        log_error "$(t ".${CUR_FILE}.warp.port_conflict")" >&2
+        return 1
+    fi
+}
+
 function field_hook_port() {
     exec_check '--port' "${FIELD_VALUE}" || return 1
     [[ -n "${FIELD_VALUE}" ]] && FIELD_VALUE="$((10#${FIELD_VALUE}))"
+    validate_warp_port_choice "${FIELD_VALUE}" "${CONFIG_DATA[tag]:-}"
 }
 
 function field_hook_reverse_port() {
     FIELD_VALUE="${FIELD_VALUE:-8443}"
     exec_check '--port' "${FIELD_VALUE}" || return 1
     FIELD_VALUE="$((10#${FIELD_VALUE}))"
+    validate_warp_port_choice "${FIELD_VALUE}" reverse
 }
 
 function field_hook_xhttp_mode() {
     FIELD_VALUE="${FIELD_VALUE:-auto}"
     exec_check '--xhttp-mode' "${FIELD_VALUE}" || return 1
     FIELD_VALUE="${FIELD_VALUE,,}"
+    validate_cdn_split_mode "${CONFIG_DATA[cdn-down]:-}" "${FIELD_VALUE}"
 }
 
 function field_hook_domain() {
@@ -1018,6 +1091,9 @@ function field_hook_cdn_down() {
     # 下行 CDN 可留空；非空时仅校验格式，避免要求 CDN 域名直解析到源站。
     [[ -n "${FIELD_VALUE}" ]] || return 0
     exec_check '--domain-format' "${FIELD_VALUE}" || return 1
+    if [[ -z "${CONFIG_DATA[tag]:-}" ]]; then
+        validate_cdn_split_mode "${FIELD_VALUE}" "$(jq -r '.xray.xhttpMode // "auto"' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
     uplink_domain="${CONFIG_DATA['cdn']:-}"
     [[ -n "${uplink_domain}" ]] || uplink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
     if [[ "${FIELD_VALUE,,}" == "${uplink_domain,,}" ]]; then
@@ -1056,6 +1132,10 @@ function field_hook_path() {
         exec_check '--path' "${FIELD_VALUE}" || return 1
     fi
     FIELD_VALUE="$(normalize_xhttp_path "${FIELD_VALUE}")"
+    if [[ "${config_tag,,}" == sni ]] && ! validate_nginx_xhttp_path "${FIELD_VALUE}"; then
+        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -1175,7 +1255,8 @@ function generate_unique_multi_port() {
         fi
     fi
 
-    while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}"; do
+    while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}" ||
+        ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null; do
         attempts=$((attempts + 1))
         if ((attempts >= 128)); then
             log_error 'Unable to generate an unused Xray port.' >&2
@@ -1761,7 +1842,7 @@ function handler_routing() {
         )
     ')" || return 1
 
-    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"
+    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh
 }
 
 # =============================================================================
@@ -1811,6 +1892,11 @@ function handler_set_cdn_backend() {
         ;;
     esac
 
+    if [[ "${requested_backend}" == nginx ]] &&
+        ! validate_nginx_xhttp_path "$(normalize_xhttp_path "$(jq -r '.xray.path // ""' <<<"${SCRIPT_CONFIG}")")"; then
+        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
+        return 1
+    fi
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
         --arg backend "${requested_backend}" '
         .xray.cdnBackend = $backend |
@@ -1832,6 +1918,10 @@ function handler_set_cdn_backend() {
 # 返回值: 无 (直接修改 SCRIPT_CONFIG 全局变量和 SCRIPT_CONFIG_PATH 文件)
 # =============================================================================
 function handler_script_config() {
+    local requested_tag="${1:-${CONFIG_DATA[tag]:-}}"
+    if [[ "${requested_tag,,}" == cdn ]]; then
+        validate_cdn_split_mode "${CONFIG_DATA[cdn-down]:-}" "${CONFIG_DATA[xhttp-mode]:-auto}" || return 1
+    fi
     # 打印绿色的配置更新提示
     log_config "$(t ".${CUR_FILE}.script.config_update")" >&2
     # 重置脚本配置 (默认重置 xray 部分)
@@ -2534,6 +2624,9 @@ function handler_multi_xray_config() {
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
+    if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
+        validate_warp_listeners "${XRAY_CONFIG}" || return 1
+    fi
 
     # 持久化过滤前的用户规则：WARP 未开启时运行时被过滤的 warp 规则必须保留，
     # 模板和功能派生规则在每次构建时重建。
@@ -2621,7 +2714,8 @@ function handler_xray_config() {
     fi
     if protocol_uses_xhttp "${CONFIG_TAG}"; then
         XHTTP_PATH="$(normalize_xhttp_path "${XHTTP_PATH}")"
-        if [[ -z "${XHTTP_PATH}" ]] || ! validate_xhttp_path "${XHTTP_PATH}"; then
+        if [[ -z "${XHTTP_PATH}" ]] || ! validate_xhttp_path "${XHTTP_PATH}" ||
+            { protocol_uses_nginx "${CONFIG_TAG}" "${CDN_BACKEND}" && ! validate_nginx_xhttp_path "${XHTTP_PATH}"; }; then
             log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
             return 1
         fi
@@ -2855,6 +2949,9 @@ function handler_xray_config() {
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
+    if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
+        validate_warp_listeners "${XRAY_CONFIG}" || return 1
+    fi
 
     # 持久化过滤前的用户规则：WARP 未开启时运行时被过滤的 warp 规则必须保留，
     # 模板和功能派生规则在每次构建时重建。
@@ -5166,7 +5263,7 @@ function handler_purge() {
     handler_legacy_firewall_sweep ||
         log_warn "$(t ".${CUR_FILE}.purge.legacy_sweep_failed")" >&2
 
-    updated_config="$(reset_json_fields "${SCRIPT_CONFIG}" 'xray')" || return 1
+    updated_config="$(purged_xray_state)" || return 1
     staged_config="$(mktemp "${SCRIPT_CONFIG_PATH}.purge.XXXXXX")" || return 1
     if ! write_config "${updated_config}" "${staged_config}"; then
         rm -f -- "${staged_config}"
@@ -5300,6 +5397,24 @@ function restore_nginx_service_state() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_restart() {
+    # 路由和 WARP 只影响 Xray。保留开机策略，原来停机时仅验证和写入配置。
+    if [[ "${1:-}" == refresh ]]; then
+        if [[ "$2" == 1 ]]; then
+            systemctl reset-failed xray 2>/dev/null || true
+            if ! systemctl -q restart xray || ! systemctl -q is-active xray; then
+                report_xray_service_failure restart
+                return 1
+            fi
+        elif systemctl -q is-active xray; then
+            systemctl -q stop xray || return 1
+        fi
+        if [[ "$3" == 1 ]]; then
+            systemctl -q is-enabled xray || systemctl -q enable xray || return 1
+        elif systemctl -q is-enabled xray; then
+            systemctl -q disable xray || return 1
+        fi
+        return 0
+    fi
     local finalize_non_nginx=0
     local nginx_was_active=0 nginx_was_enabled=0
     # Remove a script-owned short-lived IP renewal job before changing any
@@ -5458,6 +5573,8 @@ function obtain_warp_endpoint() {
     local warp_host=''
 
     if ! exec_docker '--warp-health'; then
+        # 自动修复会尝试回收未提交事务，不能对正在验证的候选容器执行。
+        [[ "${_WARP_RESET_ACTIVE:-0}" == 0 ]] || return 1
         if cmd_exists 'docker'; then
             # best effort：迁移失败时由下面的 --obtain-container-ip 给出最终结论。
             exec_docker '--repair-warp' || true
@@ -5517,7 +5634,7 @@ function handler_warp() {
         # 关闭：用户的分流意图与当前生效状态分离——只改状态位，.rules 原样保留；
         # 生成侧在 WARP 关闭时过滤运行时 warp 规则，重新开启后规则继续生效。
         SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq '.xray.warp = 0')" || return 1
-        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
             log_error "$(t ".${CUR_FILE}.warp.disable_config_fail")" >&2
             return 1
         fi
@@ -5529,11 +5646,13 @@ function handler_warp() {
         else
             # 没有 Docker 时容器状态无从判定；配置层已关闭，只告警不失败。
             log_warn "$(t ".${CUR_FILE}.warp.disable_no_docker")" >&2
+            return 1
         fi
         log_config "$(t ".${CUR_FILE}.warp.disabled_keep_rules")" >&2
         return 0
     fi
 
+    validate_warp_listeners "${previous_xray_config}" || return 1
     # 开启分支：只有这里才安装/启动 Docker 与构建镜像。
     handler_docker || return 1
     if ! exec_docker '--build-warp'; then
@@ -5543,10 +5662,11 @@ function handler_warp() {
     fi
     # 记录本次调用前容器是否已在运行：配置事务失败时只清理「本次新开启」的容器，
     # 不误停原本就在运行的容器（例如 config bit 漂移的场景）。
-    if docker inspect xray-script-warp >/dev/null 2>&1 &&
-        [[ "$(docker inspect --format='{{.State.Running}}' xray-script-warp 2>/dev/null)" == 'true' ]]; then
-        container_was_running=1
-    fi
+    case "$(exec_docker '--warp-status')" in
+    enabled | unhealthy) container_was_running=1 ;;
+    missing | stopped) ;;
+    *) log_error "$(t ".${CUR_FILE}.docker_unavailable")" >&2; return 1 ;;
+    esac
     if ! container_ip="$(exec_docker '--enable-warp')" || [[ -z "${container_ip}" ]]; then
         # docker 层按契约保留容器便于重试，这里只输出结论与修复提示。
         log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
@@ -5558,7 +5678,7 @@ function handler_warp() {
         log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
         return 1
     }
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         SCRIPT_CONFIG="${previous_script_config}"
         if [[ "${container_was_running}" -eq 0 ]]; then
             exec_docker '--disable-warp' >/dev/null 2>&1 || true
@@ -5583,6 +5703,8 @@ function handler_warp() {
 declare _WARP_RESET_ACTIVE=0
 declare _WARP_RESET_COMMITTED=0
 declare _WARP_RESET_XRAY_WAS_ACTIVE=1
+declare _WARP_RESET_XRAY_WAS_ENABLED=0
+declare _WARP_RESET_APPLY_STARTED=0
 declare _WARP_RESET_PREVIOUS_SCRIPT_CONFIG=''
 declare _WARP_RESET_PREVIOUS_XRAY_CONFIG=''
 
@@ -5597,61 +5719,48 @@ function _warp_reset_disarm_traps() {
     _WARP_RESET_ACTIVE=0
     _WARP_RESET_COMMITTED=0
     _WARP_RESET_XRAY_WAS_ACTIVE=1
+    _WARP_RESET_XRAY_WAS_ENABLED=0
+    _WARP_RESET_APPLY_STARTED=0
     _WARP_RESET_PREVIOUS_SCRIPT_CONFIG=''
     _WARP_RESET_PREVIOUS_XRAY_CONFIG=''
 }
 
 # =============================================================================
-# 函数名称: _warp_reset_rollback
-# 功能描述: 取消未完成的 WARP 重置事务并恢复重置前的落盘状态。
-#           1. 调用 docker.sh --rollback-reset-warp 恢复旧容器/镜像/数据；
-#           2. 回滚成功后提交 previous_xray_config + previous_script_config；仅当
-#              Xray 原本在运行（_WARP_RESET_XRAY_WAS_ACTIVE=1）时才 handler_restart，
-#              用户刻意停止的服务不得因为一次失败的重置被启动（失败按「回滚不完整」
-#              降级处理）；
-#           3. 回滚不完整时把 .xray.warp=0 落盘并用关闭 WARP 的配置重建运行态，
-#              避免运行配置继续引用不可用的 WARP 出站（分流黑洞），最后输出
-#              reset_rollback_fail 提示再次执行重置修复。
-# 参数:
-#   $1: previous_script_config - 重置前的脚本配置
-#   $2: previous_xray_config   - 重置前的运行配置
-# 返回值: 0-已恢复到重置前状态 1-回滚不完整（已按关闭 WARP 降级并提示修复）
-# =============================================================================
+# 回滚容器后复查原 WARP 端点。若无法恢复，尝试成对提交禁用 WARP 的
+# 配置并保留分流规则；拒绝覆盖操作期间的手工改动。
 function _warp_reset_rollback() {
-    local previous_script_config="$1"
-    local previous_xray_config="$2"
+    local previous_script_config="$1" previous_xray_config="$2"
     local rollback_status=0
-
-    # 回滚期间的清理动作不得再次触发本事务的 trap。
+    local -a refresh=(refresh "${_WARP_RESET_XRAY_WAS_ACTIVE}" "${_WARP_RESET_XRAY_WAS_ENABLED}")
     _WARP_RESET_ACTIVE=0
     trap - EXIT HUP INT TERM
 
     SCRIPT_CONFIG="${previous_script_config}"
+    XRAY_CONFIG="${previous_xray_config}"
     if ! exec_docker '--rollback-reset-warp'; then
         rollback_status=1
-    elif ! commit_xray_and_script_config "${previous_xray_config}" "${previous_script_config}"; then
+    elif jq -e '(.xray.warp | tonumber?) == 1' <<<"${previous_script_config}" >/dev/null &&
+        ! exec_docker '--warp-health' && ! exec_docker '--wait-restored-warp'; then
         rollback_status=1
-    elif [[ "${_WARP_RESET_XRAY_WAS_ACTIVE:-1}" -eq 1 ]] && ! handler_restart; then
-        rollback_status=1
+    elif [[ "${_WARP_RESET_APPLY_STARTED}" == 1 ]]; then
+        if ! runtime_guard_assert_current ||
+            ! commit_xray_and_script_config "${previous_xray_config}" "${previous_script_config}" ||
+            ! handler_restart "${refresh[@]}"; then
+            rollback_status=1
+        fi
     fi
-
     if [[ "${rollback_status}" -eq 0 ]]; then
         log_config "$(t ".${CUR_FILE}.warp.reset_recovered")" >&2
         return 0
     fi
 
-    # 容器回滚不完整：关闭 WARP 位并重建运行配置，保证不会有规则继续指向
-    # 可能已消失的 WARP 出站；持久化 .rules 仍保留，修复后重新开启即可恢复。
-    SCRIPT_CONFIG="$(printf '%s\n' "${previous_script_config}" | jq '.xray.warp = 0')" ||
-        SCRIPT_CONFIG="${previous_script_config}"
-    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" >/dev/null 2>&1 || true
-    if handler_xray_config 1; then
-        # 原本未运行时只落盘关闭 WARP 的配置，不启动服务。
-        if [[ "${_WARP_RESET_XRAY_WAS_ACTIVE:-1}" -eq 1 ]]; then
-            handler_restart || true
-        fi
+    if runtime_guard_assert_current &&
+        SCRIPT_CONFIG="$(jq '.xray.warp = 0' <<<"${previous_script_config}")" &&
+        handler_xray_config 1 && handler_restart "${refresh[@]}"; then
+        log_error "$(t ".${CUR_FILE}.warp.reset_rollback_fail")" >&2
+    else
+        log_error "$(t ".${CUR_FILE}.warp.reset_recovery_failed")" >&2
     fi
-    log_error "$(t ".${CUR_FILE}.warp.reset_rollback_fail")" >&2
     return 1
 }
 
@@ -5714,8 +5823,12 @@ function handler_reset_warp() {
     local previous_script_config='' previous_xray_config='' container_ip=''
 
     warp_status="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.warp // 0) | tonumber? // 0')" || return 1
-    if cmd_exists 'docker' && docker inspect xray-script-warp >/dev/null 2>&1; then
-        container_present=1
+    if cmd_exists 'docker' && [[ "${warp_status}" -ne 1 ]]; then
+        case "$(exec_docker '--warp-status')" in
+        enabled | unhealthy | stopped) container_present=1 ;;
+        missing) ;;
+        *) log_error "$(t ".${CUR_FILE}.docker_unavailable")" >&2; return 1 ;;
+        esac
     fi
     # 先判状态再谈 Docker：配置位未开启且没有容器时本次重置没有可做的事。
     if [[ "${warp_status}" -ne 1 && "${container_present}" -eq 0 ]]; then
@@ -5756,15 +5869,14 @@ function handler_reset_warp() {
         log_error "$(t ".${CUR_FILE}.warp.config_unavailable")" >&2
         return 1
     fi
-    # 快照 Xray 是否本来在运行：失败回滚只恢复配置文件，不能把用户刻意停止的
-    # 服务启动（handler_restart 对 inactive 服务会 start+enable）。
-    _WARP_RESET_XRAY_WAS_ACTIVE=1
-    if cmd_exists 'systemctl' && ! systemctl -q is-active xray; then
-        _WARP_RESET_XRAY_WAS_ACTIVE=0
-    fi
+    validate_warp_listeners "${previous_xray_config}" || return 1
+    runtime_guard_preflight || return 1
+    _WARP_RESET_XRAY_WAS_ACTIVE=0
+    _WARP_RESET_XRAY_WAS_ENABLED=0
+    _WARP_RESET_APPLY_STARTED=0
+    systemctl -q is-active xray && _WARP_RESET_XRAY_WAS_ACTIVE=1
+    systemctl -q is-enabled xray && _WARP_RESET_XRAY_WAS_ENABLED=1
 
-    # 事务保护覆盖 clean → prepare → apply → commit 全程：中途 Ctrl-C/SIGHUP
-    # 或意外退出都会回滚容器事务并恢复旧配置，不留下悬挂的重置事务。
     _WARP_RESET_ACTIVE=1
     _WARP_RESET_COMMITTED=0
     _WARP_RESET_PREVIOUS_SCRIPT_CONFIG="${previous_script_config}"
@@ -5785,27 +5897,28 @@ function handler_reset_warp() {
         return 1
     fi
 
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    _WARP_RESET_APPLY_STARTED=1
+    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
         _warp_reset_disarm_traps
         return 1
     fi
 
-    if ! exec_docker '--commit-reset-warp'; then
+    if [[ "${warp_status}" -ne 1 ]] && ! exec_docker '--disable-warp'; then
+        log_error "$(t ".${CUR_FILE}.warp.disable_container_fail")" >&2
         _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
         _warp_reset_disarm_traps
         return 1
     fi
-
-    # 提交成功：先标记再解除 trap，避免兜底回滚已提交的事务。
+    if ! runtime_guard_assert_current || ! exec_docker '--commit-reset-warp' "${warp_status}" defer; then
+        _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
+        _warp_reset_disarm_traps
+        return 1
+    fi
     _WARP_RESET_COMMITTED=1
     _warp_reset_disarm_traps
+    exec_docker '--finish-reset-warp' || log_warn "$(t '.docker.warp.reset.cleanup_warn')" >&2
     if [[ "${warp_status}" -ne 1 ]]; then
-        # 进入时 WARP 处于关闭状态（只残留容器）：重建后保持关闭语义，停掉新容器，
-        # 避免配置位与容器状态不一致、菜单显示「检测到遗留容器」。
-        if ! exec_docker '--disable-warp'; then
-            log_warn "$(t ".${CUR_FILE}.warp.disable_container_fail")" >&2
-        fi
         log_config "$(t ".${CUR_FILE}.warp.reset_disabled_done")" >&2
         return 0
     fi
@@ -6027,7 +6140,7 @@ function handler_sync_nginx_xhttp_path() {
     protocol_uses_nginx "${config_tag}" "$(get_cdn_backend)" || return 0
 
     xhttp_path="$(normalize_xhttp_path "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.path // ""')")"
-    if [[ -z "${xhttp_path}" ]] || ! validate_xhttp_path "${xhttp_path}"; then
+    if [[ -z "${xhttp_path}" ]] || ! validate_nginx_xhttp_path "${xhttp_path}"; then
         log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
         return 1
     fi
@@ -6787,7 +6900,7 @@ function handler_change_domain() {
     XHTTP_PATH="$(normalize_xhttp_path "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.path // ""')")"
     CONFIG_TAG="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')"
     if { protocol_uses_xhttp "${CONFIG_TAG}" && [[ -z "${XHTTP_PATH}" ]]; } ||
-        ! validate_xhttp_path "${XHTTP_PATH}"; then
+        ! validate_nginx_xhttp_path "${XHTTP_PATH}"; then
         log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
         return 1
     fi
@@ -7947,6 +8060,9 @@ function main() {
     --relay|--routing|--warp|--reset-warp|--reverse|--lan-enable|--lan-disable|--lan-add|--lan-remove|--script-config|--xray-config|--change-port|--change-domain|--change-cdn-down|--cdn-backend|--quick|--install)
         runtime_guard_acquire_lock || return 1
         SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        case "${option}" in
+        --install|--quick|--script-config) migrate_legacy_xray_purge || return 1 ;;
+        esac
         runtime_guard_preflight || return 1
         ;;
     esac
@@ -7957,7 +8073,11 @@ function main() {
     --install) handler_install "$@" ;;        # 安装 Xray
     --version) handler_xray_version "$1" ;;   # 设置 Xray 版本
     --resolve-version) handler_xray_version "$1" 'n' ;; # 仅解析 Xray 版本
-    --purge) handler_purge ;;                 # 卸载 Xray
+    --purge)
+        runtime_guard_acquire_lock || return 1
+        SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        handler_purge
+        ;;
     --nginx-install)
         reject_nginx_action_in_cdn_direct_mode || return 1
         handler_nginx_install

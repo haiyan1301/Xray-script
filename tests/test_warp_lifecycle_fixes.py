@@ -25,14 +25,20 @@ failure = os.environ.get('TEST_FAILURE', '')
 def save(): path.write_text(json.dumps(state))
 def fail(code=42): sys.exit(code)
 if args[0] == 'info': pass
+elif args[:2] == ['container', 'ls']:
+    if failure == 'daemon': fail()
+    print('\n'.join(containers))
 elif args[0] == 'inspect':
     name = args[-1]
-    if name not in containers: fail()
+    if name not in containers or failure in ('daemon', 'inspect'): fail()
     c = containers[name]
     fmt = args[1] if len(args) > 2 else ''
     if fmt == '--format={{.Image}}': print(c['image'])
     elif fmt == '--format={{.State.Status}}': print('running' if c['running'] else 'exited')
     elif fmt == '--format={{.State.Running}}': print(str(c['running']).lower())
+    elif fmt == '--format={{.State.Status}}:{{.HostConfig.RestartPolicy.Name}}':
+        print(('running' if c['running'] else 'exited') + ':' + c['restart'])
+    elif failure == 'read-policy' and fmt == '--format={{.HostConfig.RestartPolicy.Name}}': fail()
     elif fmt == '--format={{.HostConfig.RestartPolicy.Name}}': print(c['restart'].split(':')[0])
     elif fmt == '--format={{.HostConfig.RestartPolicy.MaximumRetryCount}}': print(c['restart'].split(':')[1] if ':' in c['restart'] else '0')
 elif args[:2] == ['image', 'inspect']:
@@ -42,6 +48,15 @@ elif args[:2] == ['image', 'rm']:
     images.pop(args[-1], None); save()
 elif args[0] == 'tag':
     images[args[2]] = images.get(args[1], args[1]); save()
+elif args[0] == 'run' and '--rm' in args:
+    tx = work / 'transaction'
+    assert (tx / 'committed').is_file()
+    assert (tx / 'new-registration').is_file()
+    assert args[args.index('--mount') + 1] == f'type=bind,src={tx}/data,dst=/var/lib/cloudflare-warp'
+    assert (tx / 'data/reg.json').read_text() == 'original identity'
+    assert (work / 'data/reg.json').read_text() == 'candidate wrote state'
+    assert 'registration delete' in args[-1] and 'registration new' not in args[-1]
+    (work / 'old-retired').touch()
 elif args[0] == 'run':
     name = next(a.split('=', 1)[1] for a in args if a.startswith('--name='))
     data = pathlib.Path(next(args[i+1] for i,a in enumerate(args) if a == '-v').split(':')[0])
@@ -86,6 +101,7 @@ class WarpLifecycleFixes(unittest.TestCase):
         names = ["_warp_container_state", "_warp_run_container", "_warp_container_uses_image",
                  "_warp_image_id", "_warp_tx_cleanup_backup_containers", "_warp_tx_cleanup_images",
                  "_warp_tx_cleanup_transaction_dir", "_warp_finish_transaction_cleanup",
+                 "_warp_retire_previous_registration", "disable_warp", "_warp_status",
                  "_warp_tx_restore_data", "_warp_recover_pending_transaction", "rollback_warp_reset",
                  "prepare_warp_reset", "commit_warp_reset", "_warp_migrate_container"]
         body = (ROOT / "lib/transaction.sh").read_text() + "\n" + definitions("service/docker.sh", *names)
@@ -108,6 +124,7 @@ log_warn() { :; }
 log_error() { :; }
 log_tip() { :; }
 print_info() { :; }
+print_warn() { :; }
 wait_for_warp() {
     local count=0
     [[ ! -f "${TEST_WORK}/wait-count" ]] || read -r count <"${TEST_WORK}/wait-count"
@@ -130,6 +147,69 @@ _warp_migrate_container 0
         (self.work / "data").mkdir(exist_ok=True)
         (self.work / "data/reg.json").write_text("original identity")
         return old
+
+    def docker_body(self):
+        return self.migration_body().rsplit("_warp_migrate_container 0", 1)[0]
+
+    def read_model(self):
+        return json.loads((self.work / "docker-state.json").read_text())
+
+    def test_new_registration_is_retired_only_after_commit_on_an_isolated_mount(self):
+        for failure in ["stop", "run", "ready", "commit", ""]:
+            with self.subTest(failure=failure):
+                old = self.setup_migration()
+                (self.work / "wait-count").write_text("0\n")
+                result = self.bash(self.docker_body() + """
+prepare_warp_reset new latest || exit 1
+test ! -f "$TEST_WORK/old-retired" || exit 2
+if ! commit_warp_reset 1 defer; then rollback_warp_reset || exit 2; exit 1; fi
+test ! -f "$TEST_WORK/old-retired" || exit 2
+_warp_finish_transaction_cleanup
+""", {"TEST_FAILURE": failure})
+                self.assertEqual(result.returncode, int(bool(failure)), result.stdout + result.stderr)
+                self.assertFalse((self.work / "transaction").exists())
+                self.assertEqual((self.work / "old-retired").exists(), not failure)
+                self.assertNotIn("exec warp warp-cli", (self.work / "commands").read_text())
+                self.assertEqual((self.work / "data/reg.json").read_text(),
+                                 "original identity" if failure else "candidate wrote state")
+                if failure:
+                    self.assertEqual(self.read_model()["containers"], {"warp": old})
+
+    def test_disable_fails_on_unconfirmed_state_or_policy(self):
+        for failure in ["inspect", "daemon", "update", "stop", ""]:
+            with self.subTest(failure=failure):
+                self.setup_migration()
+                result = self.bash(self.docker_body() + "disable_warp", {"TEST_FAILURE": failure})
+                self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
+                container = self.read_model()["containers"]["warp"]
+                self.assertEqual(container["running"], failure in ("inspect", "daemon", "stop"))
+                self.assertEqual(container["restart"] == "no", failure in ("", "stop"))
+        state = self.read_model()
+        state["containers"] = {}
+        (self.work / "docker-state.json").write_text(json.dumps(state))
+        result = self.bash(self.docker_body() + "disable_warp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_policy_snapshot_does_not_enable_restart(self):
+        old = self.setup_migration(running=False)
+        result = self.bash(self.docker_body() + "prepare_warp_reset new latest", {"TEST_FAILURE": "read-policy"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.read_model()["containers"], {"warp": old})
+        self.assertNotIn("update --restart", (self.work / "commands").read_text())
+
+    def test_disabled_reset_requires_stopped_container_and_no_restart(self):
+        self.setup_migration(running=False)
+        result = self.bash(self.docker_body() + """
+prepare_warp_reset keep latest || exit 1
+if commit_warp_reset 0 defer; then exit 2; fi
+docker stop warp || exit 3
+if commit_warp_reset 0 defer; then exit 4; fi
+disable_warp && commit_warp_reset 0
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_model()["containers"],
+                         {"warp": {"image": "new-id", "running": False, "restart": "no"}})
+        self.assertFalse((self.work / "transaction").exists())
 
     def test_failed_migration_restores_container_image_policy_and_identity(self):
         for failure in ["update", "stop", "rename", "run", "ready", "commit"]:

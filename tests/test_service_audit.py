@@ -253,6 +253,7 @@ log_warn() { printf '%s\n' "$*" >&2; }
 _warp_container_state() { printf 'running\n'; }
 docker() {
     printf '%s\n' "$*" >>"${TEST_WORK}/commands"
+    if [[ "$1" == inspect ]]; then echo exited:no; fi
     return 0
 }
 disable_warp
@@ -266,6 +267,7 @@ disable_warp
                 "info",
                 "update --restart=no xray-script-warp",
                 "stop xray-script-warp",
+                "inspect --format={{.State.Status}}:{{.HostConfig.RestartPolicy.Name}} xray-script-warp",
             ],
         )
 

@@ -303,9 +303,16 @@ function handler_apply_relay_config() {
     mode="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.relay.mode')" || return 1
     relay_preserve_sniffed_targets || return 1
     # Repeated application always produces a single selected outbound/rule.
-    XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" | jq '
+    # An unrelated relay must never change which WARP targets are blocked.
+    # Preserve order within groups and keep special inbounds ahead of blocks.
+    XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" | jq --arg legacy "${_XRAY_LEGACY_RULE_ORDER:-0}" '
         .outbounds |= map(select(((.tag // "") | startswith("xray-script-relay-")) | not)) |
-        .routing.rules |= map(select(((.ruleTag // "") | startswith("xray-script-relay")) | not))
+        .routing.rules |= map(select(((.ruleTag // "") | startswith("xray-script-relay")) | not)) |
+        if $legacy != "1" and any(.routing.rules[]; .outboundTag == "warp") then
+            .routing.rules |= sort_by(
+                if ((.ruleTag // "") | test("^(api$|reverse-|anti-steal-|lan-)")) then 0
+                elif .outboundTag == "block" then 1 else 2 end)
+        else . end
     ')" || return 1
     [[ "${mode}" != 'off' ]] || return 0
     node="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -c '.xray.relay as $r | $r.nodes[] | select(.id == $r.active)')" || return 1
