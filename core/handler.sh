@@ -36,6 +36,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 # 引入公共库
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 source "${PROJECT_ROOT}/lib/relay.sh"
 source "${PROJECT_ROOT}/lib/relay-menu.sh"
 source "${PROJECT_ROOT}/lib/runtime-guard.sh"
@@ -200,51 +201,23 @@ function get_xray_runtime_cert_dir() {
 
 function handler_recover_runtime_services() {
     local restore_status=0
-    local runtime_reload_safe=1
-    local xray_ready=0
-
+    if systemctl -q is-active xray && ! systemctl -q stop xray; then
+        return 1
+    fi
     if current_protocol_uses_nginx; then
-        # The process may still have the failed direct config loaded in memory;
-        # stop it before Nginx attempts to reclaim TCP/443.
-        if systemctl -q is-active xray && ! systemctl -q stop xray; then
-            restore_status=1
-        fi
-        # Container failures must be reported, but cannot prevent the core
-        # Nginx/Xray recovery attempts that follow.
         handler_restore_configured_web_backend || restore_status=1
-        handler_nginx_start || restore_status=1
-    else
-        # Restore the service ownership described by the script snapshot, even
-        # for UDP/443 or non-443 protocols that do not conflict with Nginx.
-        # This prevents a failed CDN/SNI transition from leaving Nginx enabled.
-        # Attempt the listener handoff first; cleanup failures are accumulated
-        # so the restored Xray runtime is still reloaded below.
+        # A running master may still serve the failed candidate. Validate the
+        # restored includes and explicitly reload before declaring recovery.
+        handler_nginx_start recover || restore_status=1
+    elif [[ "${1:-}" == from-nginx ]] && nginx_layout_matches owned; then
         handler_nginx_stop || restore_status=1
         handler_cloudreve_v3 'stop' || restore_status=1
         handler_cloudreve_v4 'stop' || restore_status=1
     fi
-
-    # Reload the restored file even when Xray was still active. handler_start
-    # alone would otherwise leave the failed replacement loaded in memory.
-    if systemctl -q is-active xray && ! systemctl -q stop xray; then
-        restore_status=1
-        runtime_reload_safe=0
-    fi
-    # A transient first stop failure can make the earlier Nginx start collide
-    # with Xray's failed direct listener. Once Xray is safely stopped, retry
-    # the restored Nginx service before loading the socket-based Xray config.
-    if current_protocol_uses_nginx &&
-        [[ "${runtime_reload_safe}" -eq 1 ]] &&
-        ! systemctl -q is-active nginx; then
-        handler_nginx_start || restore_status=1
-    fi
     if handler_start; then
-        [[ "${runtime_reload_safe}" -eq 1 ]] && xray_ready=1
+        handler_restore_certificate_renewal_hooks || restore_status=1
     else
         restore_status=1
-    fi
-    if [[ "${xray_ready}" -eq 1 ]]; then
-        handler_restore_certificate_renewal_hooks || restore_status=1
     fi
     return "${restore_status}"
 }
@@ -3409,7 +3382,8 @@ function reload_certificate_consumer() {
         ;;
     nginx)
         if systemctl -q is-active nginx; then
-            nginx -t >/dev/null 2>&1 && systemctl -q reload nginx
+            require_managed_nginx && /usr/sbin/nginx -t -c "${NGINX_CONFIG_DIR}/nginx.conf" &&
+                systemctl -q reload nginx
         fi
         ;;
     *) return 1 ;;
@@ -3942,7 +3916,7 @@ function run_with_nginx_temporarily_stopped() (
     # The subshell keeps this EXIT trap isolated from callers. It also restores
     # Nginx when acme.sh is interrupted instead of only covering normal returns.
     trap 'restore_temporary_nginx_state >/dev/null 2>&1 || true' EXIT
-    if systemctl -q is-active nginx; then
+    if systemctl -q is-active nginx && nginx_layout_matches runtime; then
         nginx_was_active=1
         systemctl -q stop nginx || return 90
     fi
@@ -4376,62 +4350,13 @@ function handler_change_cdn_down_direct() {
 }
 
 function handler_change_cdn_down_nginx() {
-    local old_config="${SCRIPT_CONFIG}"
-    local old_domain new_domain transaction_dir='' runtime_snapshot=''
-    local operation_status=0
-
-    old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
+    local old_domain
+    old_domain="$(jq -r '.nginx.cdnDown // ""' <<<"${SCRIPT_CONFIG}")" || return 1
     exec_read 'cdn-down' || return 1
-    new_domain="${CONFIG_DATA['cdn-down']:-}"
-    [[ "${new_domain}" != "${old_domain}" ]] || return 0
-    transaction_dir="$(create_change_domain_transaction "${old_domain}" "${new_domain}")" || return 1
-    if [[ -L "${XRAY_CONFIG_PATH}" || ( -e "${XRAY_CONFIG_PATH}" && ! -f "${XRAY_CONFIG_PATH}" ) ]]; then
-        cleanup_change_domain_transaction "${transaction_dir}" || true
-        return 1
-    elif [[ -f "${XRAY_CONFIG_PATH}" ]]; then
-        runtime_snapshot="$(mktemp "${XRAY_CONFIG_PATH}.cdn-down.XXXXXX")" || {
-            cleanup_change_domain_transaction "${transaction_dir}" || true
-            return 1
-        }
-        cp -p -- "${XRAY_CONFIG_PATH}" "${runtime_snapshot}" || {
-            rm -f -- "${runtime_snapshot}"
-            cleanup_change_domain_transaction "${transaction_dir}" || true
-            return 1
-        }
-    fi
-
-    # Defer deletion of the old renewal target until Xray has accepted the
-    # updated runtime; the outer transaction can then restore it intact.
-    handler_change_domain 'cdnDown' 'n' 'y' || operation_status=1
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_web "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.web // "normal"')" 'n' || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_xray_config 1 || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_restart || operation_status=1
-    fi
-    if [[ "${operation_status}" -ne 0 ]]; then
-        SCRIPT_CONFIG="${old_config}"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || true
-        if [[ -n "${runtime_snapshot}" ]]; then
-            cp -p -- "${runtime_snapshot}" "${XRAY_CONFIG_PATH}" || true
-        else
-            rm -f -- "${XRAY_CONFIG_PATH}" || true
-        fi
-        rollback_change_domain_transaction "${transaction_dir}" 'y' || true
-        handler_restore_certificate_renewal_hooks >/dev/null 2>&1 || true
-        handler_restart >/dev/null 2>&1 || true
-        [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
+    [[ "${CONFIG_DATA[cdn-down]:-}" != "${old_domain}" ]] || return 0
+    if ! handler_change_domain cdnDown n y apply; then
         log_error "$(t ".${CUR_FILE}.cdn_split.config_fail")" >&2
         return 1
-    fi
-    cleanup_change_domain_transaction "${transaction_dir}" || return 1
-    [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
-    if [[ -n "${old_domain}" && "${old_domain}" != "${new_domain}" ]] &&
-        acme_manages_certificate "${old_domain}"; then
-        cleanup_acme_certificate_if_unused "${old_domain}" 'y' || true
     fi
     log_info "$(t ".${CUR_FILE}.cdn_split.updated")" >&2
 }
@@ -4451,10 +4376,21 @@ function handler_cleanup_stale_cdn_down() {
     nginx_cert_dir="${NGINX_CONFIG_DIR}/certs/${stale_domain}"
     direct_acme_dir="$(get_cdn_direct_cert_dir "${stale_domain}" '1')" || return 1
     direct_custom_dir="$(get_cdn_direct_cert_dir "${stale_domain}" '2')" || return 1
-    if [[ "${cleanup_mode}" != 'renew-only' ]]; then
-        rm -f -- \
-            "${NGINX_CONFIG_DIR}/sites-available/${stale_domain}.conf" \
-            "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
+    if [[ "${cleanup_mode}" == 'renew-only' ]]; then
+        if acme_manages_certificate "${stale_domain}"; then
+            cleanup_acme_certificate_if_unused "${stale_domain}" 'n' || return 1
+        fi
+        return 0
+    fi
+    if [[ -e "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" ||
+        -L "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" ]]; then
+        nginx_site_is_managed "${stale_domain}" || return 1
+        rm -f -- "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
+    fi
+    local old_site="${NGINX_CONFIG_DIR}/sites-available/${stale_domain}.conf"
+    if [[ -e "${old_site}" || -L "${old_site}" ]]; then
+        [[ -f "${old_site}" && ! -L "${old_site}" ]] && grep -Fxq '# xray_script' "${old_site}" || return 1
+        rm -f -- "${old_site}" || return 1
     fi
     if acme_manages_certificate "${stale_domain}"; then
         cleanup_acme_certificate_if_unused \
@@ -4731,6 +4667,7 @@ function handler_prepare_protocol_services() {
         return 0
     fi
 
+    require_managed_nginx || return 1
     if xray_runtime_owns_tcp_443 && systemctl -q is-active xray; then
         if ! systemctl -q stop xray; then
             log_error "$(t ".${CUR_FILE}.cdn_direct.release_port_fail")" >&2
@@ -4747,8 +4684,8 @@ function handler_prepare_protocol_services() {
     cdn)
         # 从 SNI 切换到纯 CDN 时，旧直连站点不能继续被 Nginx 加载。
         local stale_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.domain // ""')"
-        if [[ -n "${stale_domain}" ]]; then
-            rm -f "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf"
+        if [[ -n "${stale_domain}" ]] && nginx_site_is_managed "${stale_domain}"; then
+            rm -f -- "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
         fi
         handler_change_domain 'cdn' 'n' 'n' || return 1
         local cdn_down_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
@@ -5425,7 +5362,7 @@ function handler_restart() {
         log_error "$(t ".${CUR_FILE}.hy2_cert.cron_fail")" >&2
         return 1
     fi
-    if ! current_protocol_uses_nginx; then
+    if [[ "${1:-}" == from-nginx ]] && ! current_protocol_uses_nginx && nginx_layout_matches owned; then
         # Certificate and runtime JSON validation have completed by this point.
         # Only now hand any conflicting listener from the old Nginx stack to
         # Xray. Cloudreve remains available until Xray is confirmed healthy.
@@ -5438,6 +5375,7 @@ function handler_restart() {
         fi
         finalize_non_nginx=1
     elif current_protocol_uses_nginx; then
+        require_managed_nginx || return 1
         handler_sync_nginx_xhttp_path || return 1
         if [[ "${NGINX_CONFIG_CHANGED}" -eq 1 ]] ||
             ! systemctl -q is-active nginx ||
@@ -5941,10 +5879,12 @@ function handler_reset_warp() {
 # 返回值: 无 (通过调用其他脚本执行操作)
 # =============================================================================
 function handler_nginx_install() {
-    # 确保服务用户和共享组存在
+    local version='' fresh=0
+    require_managed_nginx install || return 1
     ensure_service_users || return 1
     # 检查 nginx 命令是否存在
-    if ! cmd_exists 'nginx'; then
+    if [[ ! -x /usr/sbin/nginx ]] || ! nginx_candidate_version /usr/sbin/nginx >/dev/null; then
+        fresh=1
         local install_mode_reply
         while true; do
             log_config "$(t ".${CUR_FILE}.nginx.install_mode_prompt")" >&2
@@ -5964,36 +5904,20 @@ function handler_nginx_install() {
             bash "${NGINX_PATH}" --install --brotli || return 1
         fi
         # 配置 Nginx
-        handler_nginx_config || return 1
-        # 获取 Nginx 版本
-        local NGINX_VERSION nginx_version_output
-        # nginx -V writes its version to stderr.  Keep the complete output so
-        # an incompatible binary (missing loader/library, unsupported glibc,
-        # etc.) cannot fail silently after the preceding directory messages.
-        if ! nginx_version_output="$(nginx -V 2>&1)"; then
-            log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
-            [[ -n "${nginx_version_output}" ]] && printf '%s\n' "${nginx_version_output}" >&2
-            return 1
-        fi
-        NGINX_VERSION="$(printf '%s\n' "${nginx_version_output}" | sed -n 's#^nginx version: nginx/##p' | head -n 1)"
-        if [[ -z "${NGINX_VERSION}" ]]; then
-            log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
-            printf '%s\n' "${nginx_version_output}" >&2
-            return 1
-        fi
-        # 更新脚本配置中的 Nginx 版本
-        SCRIPT_CONFIG=$(echo "${SCRIPT_CONFIG}" | jq --arg version "${NGINX_VERSION}" '.nginx.version = $version')
-        # 将更新后的脚本配置写入文件
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
     else
-        # 已安装的 Nginx 也要迁移 systemd unit 和共享 Socket 目录权限。
         bash "${NGINX_PATH}" --service-config || return 1
-        # 系统中存在 nginx 命令并不代表脚本的受管配置已经安装。
-        if [[ ! -f "${NGINX_CONFIG_DIR}/nginx.conf" ||
-            ! -d "${NGINX_CONFIG_DIR}/sites-available" ]]; then
-            handler_nginx_config || return 1
-        fi
     fi
+    version="$(nginx_candidate_version /usr/sbin/nginx)" || {
+        log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
+        return 1
+    }
+    if [[ "${fresh}" == 1 || ! -f "${NGINX_CONFIG_DIR}/nginx.conf" ||
+        ! -d "${NGINX_CONFIG_DIR}/sites-available" ]]; then
+        handler_nginx_config || return 1
+    fi
+    require_managed_nginx || return 1
+    SCRIPT_CONFIG="$(jq --arg version "${version}" '.nginx.version = $version' <<<"${SCRIPT_CONFIG}")" || return 1
+    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"
 }
 
 # =============================================================================
@@ -6015,7 +5939,7 @@ function handler_nginx_update() {
 # =============================================================================
 function handler_nginx_purge() {
     # 调用 nginx.sh 脚本卸载 Nginx
-    bash "${NGINX_PATH}" --purge
+    bash "${NGINX_PATH}" --purge || return 1
     # 重置 nginx 字段
     SCRIPT_CONFIG=$(reset_json_fields "${SCRIPT_CONFIG}" 'nginx')
     # 将重置后的脚本配置写入文件
@@ -6341,13 +6265,34 @@ function handler_sync_nginx_xhttp_path() {
 # 参数: 无
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
+function validate_nginx_effective_config() {
+    local parsed domain domains
+    # -T runs the same test as -t and reports the files actually included.
+    parsed="$(/usr/sbin/nginx -T -c "${NGINX_CONFIG_DIR}/nginx.conf")" || return 1
+    current_protocol_uses_nginx || return 0
+    grep -Fxq "# configuration file ${NGINX_CONFIG_DIR}/modules-enabled/stream.conf:" <<<"${parsed}" &&
+        grep -Eq '^[[:space:]]*listen[[:space:]]+443[[:space:]]+reuseport;' <<<"${parsed}" || return 1
+    domains="$(jq -er 'if (.xray.tag | ascii_downcase) == "sni"
+        then [.nginx.domain,.nginx.cdn] else [.nginx.cdn] + [(.nginx.cdnDown // "") | select(length > 0)] end |
+        if all(.[]; type == "string" and length > 0) then .[] else error("missing nginx domain") end' <<<"${SCRIPT_CONFIG}")" || return 1
+    while IFS= read -r domain; do
+        nginx_site_is_managed "${domain}" &&
+            grep -Fxq "# configuration file ${NGINX_CONFIG_DIR}/sites-enabled/${domain}.conf:" <<<"${parsed}" || return 1
+    done <<<"${domains}"
+}
+
 function handler_nginx_start() {
+    require_managed_nginx || return 1
     handler_sync_nginx_xhttp_path || return 1
-    if cmd_exists nginx && ! nginx -t; then
+    if ! validate_nginx_effective_config; then
         log_error "$(t ".${CUR_FILE}.nginx.config_invalid")" >&2
         return 1
     fi
-    if ! systemctl -q is-active nginx && ! systemctl -q start nginx; then
+    if systemctl -q is-active nginx; then
+        if [[ "${1:-}" == recover || "${NGINX_CONFIG_CHANGED}" == 1 ]]; then
+            systemctl -q reload nginx || return 1
+        fi
+    elif ! systemctl -q start nginx; then
         log_error "$(t ".${CUR_FILE}.nginx.start_fail")" >&2
         return 1
     fi
@@ -6369,6 +6314,7 @@ function handler_nginx_start() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_nginx_stop() {
+    require_managed_nginx owned || return 1
     if systemctl -q is-active nginx && ! systemctl -q stop nginx; then
         log_error "$(t ".${CUR_FILE}.cdn_direct.nginx_stop_fail")" >&2
         return 1
@@ -6406,6 +6352,7 @@ function handler_disable_cdn_web_stack() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_nginx_restart() {
+    require_managed_nginx || return 1
     local nginx_conf="${NGINX_CONFIG_DIR}/nginx.conf"
     if [[ -f "${nginx_conf}" ]]; then
         sed -i \
@@ -6433,7 +6380,7 @@ function handler_nginx_restart() {
     fi
 
     handler_sync_nginx_xhttp_path || return 1
-    if cmd_exists nginx && ! nginx -t; then
+    if ! validate_nginx_effective_config; then
         log_error "$(t ".${CUR_FILE}.nginx.config_invalid")" >&2
         return 1
     fi
@@ -6771,6 +6718,7 @@ function restore_change_domain_transaction() {
             restore_status=1
     done <"${transaction_dir}/manifest.tsv"
 
+    [[ "${2:-1}" == 1 ]] || return 1
     if [[ -f "${transaction_dir}/script-config.state" &&
         ! -L "${transaction_dir}/script-config.state" ]] &&
         script_state="$(<"${transaction_dir}/script-config.state")"; then
@@ -6832,6 +6780,18 @@ function create_change_domain_transaction() {
     if [[ -n "${new_domain}" && "${new_domain}" != "${old_domain}" ]]; then
         domains+=("${new_domain}")
     fi
+    # Web selection and path reconciliation can also touch the companion site.
+    local companion companions
+    companions="$(jq -r '[.nginx.domain,.nginx.cdn,.nginx.cdnDown] |
+        map(select(type == "string" and length > 0)) | unique[]' <<<"${SCRIPT_CONFIG}")" || {
+        cleanup_change_domain_transaction "${transaction_dir}" || true
+        return 1
+    }
+    while IFS= read -r companion; do
+        if [[ -n "${companion}" && "${companion}" != "${old_domain}" && "${companion}" != "${new_domain}" ]]; then
+            domains+=("${companion}")
+        fi
+    done <<<"${companions}"
     for domain in "${domains[@]}"; do
         if ! snapshot_change_domain_transaction_path \
                 "${transaction_dir}" "sites-available/${domain}.conf" ||
@@ -6851,49 +6811,440 @@ function create_change_domain_transaction() {
     printf '%s\n' "${transaction_dir}"
 }
 
-function rollback_change_domain_transaction() {
-    local transaction_dir="$1"
-    local restart_nginx="$2"
-    local rollback_status=0
+# Read all certificate choices before removing any site. The caller owns
+# the result variables used by the staging and commit helpers below.
+function read_domain_certificate_inputs() {
+    cert_source_reply="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].source // ""')" || return 1
+    local cached_hostname
+    cached_hostname="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].hostname // ""')" || return 1
+    cached_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].fullchain // ""')" || return 1
+    cached_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].privkey // ""')" || return 1
 
-    restore_change_domain_transaction "${transaction_dir}" ||
-        rollback_status=1
-    if [[ "${restart_nginx}" != 'n' ]] &&
-        ! handler_nginx_restart; then
-        rollback_status=1
+    # 证书缓存只属于它签发时使用的主机名，不能按 SNI/CDN 角色盲目复用。
+    if [[ "${cached_hostname}" != "${new_domain}" ]]; then
+        cert_source_reply=''
+        cached_fullchain=''
+        cached_privkey=''
     fi
-    # Restart reconciliation may normalize enabled-site links. Reapply the
-    # journal once more so rollback still returns the exact pre-call types,
-    # targets and metadata after the old runtime has been recovered.
-    if [[ "${restart_nginx}" != 'n' ]] &&
-        ! restore_change_domain_transaction "${transaction_dir}"; then
-        rollback_status=1
+    if [[ "${target_domain}" == 'cdnDown' && -z "${cert_source_reply}" ]]; then
+        local uplink_cert_source uplink_fullchain uplink_privkey
+        uplink_cert_source="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.source // ""')"
+        uplink_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.fullchain // ""')"
+        uplink_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.privkey // ""')"
+        if [[ "${uplink_cert_source}" == '2' ]] &&
+            validate_cdn_direct_certificate "${uplink_fullchain}" "${uplink_privkey}" "${new_domain}"; then
+            cert_source_reply='2'
+            cached_fullchain="${uplink_fullchain}"
+            cached_privkey="${uplink_privkey}"
+        fi
     fi
-    if [[ "${rollback_status}" -eq 0 ]]; then
-        cleanup_change_domain_transaction "${transaction_dir}" ||
-            rollback_status=1
+
+    while [[ ! "${cert_source_reply}" =~ ^[12]$ ]]; do
+        if [[ -n "${cert_source_reply}" ]]; then
+            log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
+        fi
+        local cert_prompt_key='prompt_cdn'
+        if [[ "${CONFIG_TAG,,}" == 'sni' && "${target_domain}" == 'domain' ]]; then
+            cert_prompt_key='prompt_sni_domain'
+        elif [[ "${CONFIG_TAG,,}" == 'sni' ]]; then
+            cert_prompt_key='prompt_sni_cdn'
+        elif [[ "${target_domain}" == 'cdnDown' ]]; then
+            cert_prompt_key='prompt_cdn_down'
+        fi
+        log_config "$(t ".${CUR_FILE}.cert_source.${cert_prompt_key}")" >&2
+        cert_source_reply="$(read_line_or_abort)" || return 1
+        cert_source_reply="${cert_source_reply:-1}"
+    done
+    if [[ "${cert_source_reply}" == "2" ]]; then
+        local user_fullchain="${cached_fullchain}"
+        local user_privkey="${cached_privkey}"
+        if [[ -z "${user_fullchain}" || -z "${user_privkey}" || ! -r "${user_fullchain}" || ! -r "${user_privkey}" ]]; then
+            while true; do
+                log_config "$(t ".${CUR_FILE}.cert_source.fullchain")" >&2
+                user_fullchain="$(read_line_or_abort)" || return 1
+                user_fullchain="$(echo "${user_fullchain}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                [[ -z "${user_fullchain}" ]] && continue
+                if [[ ! -r "${user_fullchain}" ]]; then
+                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
+                    continue
+                fi
+                break
+            done
+            while true; do
+                log_config "$(t ".${CUR_FILE}.cert_source.privkey")" >&2
+                user_privkey="$(read_line_or_abort)" || return 1
+                user_privkey="$(echo "${user_privkey}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                [[ -z "${user_privkey}" ]] && continue
+                if [[ ! -r "${user_privkey}" ]]; then
+                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
+                    continue
+                fi
+                break
+            done
+        fi
+        cached_fullchain="${user_fullchain}"
+        cached_privkey="${user_privkey}"
+        if ! validate_cdn_direct_certificate "${user_fullchain}" "${user_privkey}" "${new_domain}"; then
+            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
+            return 1
+        fi
+    else
+        cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
+        if [[ "${cert_reuse_choice}" == new && -z "$(jq -r '.nginx.ca // ""' <<<"${SCRIPT_CONFIG}")" ]]; then
+            exec_read email || return 1
+        fi
     fi
-    if [[ "${rollback_status}" -ne 0 ]]; then
-        echo "Change-domain rollback failed; transaction retained at: ${transaction_dir}" >&2
-    fi
-    return "${rollback_status}"
 }
 
-# =============================================================================
-# 函数名称: handler_change_domain
-# 功能描述: 更改 Nginx 配置中的域名 (包括 SSL 证书)。
-#           1. 获取旧域名。
-#           2. 读取新域名 (如果未提供)。
-#           3. 如果旧域名存在，则停止其证书续签并删除配置文件。
-#           4. 复制并修改新的站点配置模板。
-#           5. 申请新的 SSL 证书。
-#           6. 更新脚本配置中的域名。
-#           7. 调用 handler_nginx_restart 重启 Nginx 服务。
-# 参数:
-#   $1: target_domain - 目标域名类型 ("domain" 或 "cdn")
-#   $2: stop_cert_service - 管理停止证书签发服务类型 ("n", 或默认的 "y")
-# 返回值: 无 (通过文件操作和调用其他脚本执行)
-# =============================================================================
+# Stage files only. The transaction caller owns rollback on errors and signals.
+function stage_domain_files() {
+    if [[ "${target_domain}" == 'cdnDown' && -z "${new_domain}" ]]; then
+        if [[ -n "${old_domain}" ]] && {
+            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
+            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n';
+        }; then
+            return 1
+        fi
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '
+            .nginx.certificates //= {} |
+            .nginx.cdnDown = "" |
+            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
+            .xray.cdnDownCertHostname = "" |
+            .xray.cdnDownCertSource = "" |
+            .xray.cdnDownCertFullchain = "" |
+            .xray.cdnDownCertPrivkey = ""
+        ')"
+        # Removing the downlink site must also remove its public SNI map
+        # entry; otherwise it keeps reaching the uplink/default TLS site.
+        if [[ "${CONFIG_TAG,,}" == 'cdn' && "$(get_cdn_backend)" == 'nginx' ]]; then
+            local downlink_stream_temp
+            downlink_stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
+                return 1
+            }
+            if ! render_nginx_stream_config "${downlink_stream_temp}" ||
+                ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
+                ! mv -f -- "${downlink_stream_temp}" "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
+                rm -f -- "${downlink_stream_temp}"
+                return 1
+            fi
+        fi
+        if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+            return 1
+        fi
+        return 0
+    fi
+    local site_conf="${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"
+    local template_domain="${target_domain}"
+    [[ "${target_domain}" == 'cdnDown' ]] && template_domain='cdn'
+    if [[ -n "${old_domain}" && "${old_domain}" != "${new_domain}" ]]; then
+        remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" n &&
+            remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" n || return 1
+    fi
+    if [[ ! -e "${site_conf}" || "${stop_cert_service}" == n || "${old_domain}" != "${new_domain}" ]]; then
+        remove_change_domain_transaction_target "${site_conf}" n &&
+            remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf" n || return 1
+        if ! cp -f \
+                "${CONFIG_DIR}/nginx/conf/sites-available/${template_domain}.example.com.conf" \
+                "${site_conf}" ||
+        # 替换配置文件中的 example.com 为实际域名
+            ! sed -i "s|example.com|${new_domain}|g" "${site_conf}" ||
+        # 替换配置文件中的 /yourpath 为 xhttp path
+            ! sed -i "s|/yourpath|${XHTTP_PATH}|g" "${site_conf}"; then
+            return 1
+        fi
+        if [[ "${CONFIG_TAG,,}" == "cdn" && ( "${target_domain}" == "cdn" || "${target_domain}" == "cdnDown" ) ]]; then
+            # CDN sites share the Xray Unix socket. Keep that listener and add
+            # the domain name; converting both sites to listen 443 creates
+            # duplicate listen options when an optional downlink is enabled.
+            # Nginx accepts the socket options (ssl/backlog/proxy_protocol)
+            # only on the first server block. A second server block that
+            # repeats the options is rejected as "duplicate listen options"
+            # for the Unix socket, even when the options are identical. Keep
+            # the full options on the uplink site and use a bare listen on the
+            # downlink site; the shared socket retains SSL/PROXY settings.
+            if [[ "${target_domain}" == "cdnDown" ]]; then
+                if ! sed -i -E \
+                    's|^([[:space:]]*listen[[:space:]]+)unix:/dev/shm/nginx/cdn_to_nginx\.sock[[:space:]]+ssl[^;]*;|\1unix:/dev/shm/nginx/cdn_to_nginx.sock;|' \
+                    "${site_conf}"; then
+                    return 1
+                fi
+            fi
+            if ! grep -q "server_name" "${site_conf}"; then
+                if ! sed -i "/^[[:space:]]*server[[:space:]]*{/a\\    server_name               ${new_domain};" "${site_conf}"; then
+                    return 1
+                fi
+            fi
+        fi
+    fi
+    local cert_ok=false cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
+    if [[ "${cert_source_reply}" == 2 ]]; then
+        if install_custom_nginx_certificate_pair \
+            "${cached_fullchain}" "${cached_privkey}" \
+            "${new_domain}" "${cert_dir}"; then
+            cert_ok=true
+        else
+            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
+        fi
+        if [[ "${cert_ok}" == true ]]; then
+            log_info "$(t ".${CUR_FILE}.cert_source.install_ok")" >&2
+        fi
+    fi
+    if [[ "${cert_source_reply}" == "2" && "${cert_ok}" != true ]]; then
+        log_error "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
+    fi
+    if [[ "${cert_source_reply}" != "2" && "${cert_ok}" != true ]]; then
+        local CA_EMAIL="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.ca')"
+        # 非首次安装时，检测已有证书并询问用户
+
+        if [[ "${cert_reuse_choice}" != "new" ]]; then
+            # 用户选择复用已有证书
+            log_info "$(t ".${CUR_FILE}.cert_reuse.reusing") ${cert_reuse_choice}" >&2
+            local src_cert_dir="${NGINX_CONFIG_DIR}/certs/${cert_reuse_choice}"
+            local dst_cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
+            local managed_reuse_domain=''
+            managed_reuse_domain="$(acme_main_domain_for_name "${cert_reuse_choice}" 2>/dev/null || true)"
+            if [[ -n "${managed_reuse_domain}" ]]; then
+                if install_acme_nginx_certificate \
+                    "${managed_reuse_domain}" "${new_domain}" "${dst_cert_dir}"; then
+                    cert_ok=true
+                fi
+            elif [[ "${cert_reuse_choice}" == "${new_domain}" &&
+                -f "${dst_cert_dir}/fullchain.pem" &&
+                -f "${dst_cert_dir}/privkey.pem" ]]; then
+                cert_ok=true
+            elif [[ "${cert_reuse_choice}" != "${new_domain}" ]]; then
+                if install_custom_nginx_certificate_pair \
+                    "${src_cert_dir}/fullchain.pem" \
+                    "${src_cert_dir}/privkey.pem" \
+                    "${new_domain}" "${dst_cert_dir}"; then
+                    cert_ok=true
+                fi
+            fi
+            if [[ "${cert_ok}" != true ]]; then
+                log_error "$(t ".${CUR_FILE}.hy2_cert.apply_fail")" >&2
+            fi
+            if [[ "${cert_ok}" == true ]]; then
+                log_info "$(t ".${CUR_FILE}.cert_reuse.reuse_ok")" >&2
+            fi
+        else
+            # 用户选择重新申请证书
+            # 如果 CA 邮箱为空，则读取邮箱
+            if [[ -z "${CA_EMAIL}" ]]; then
+                CA_EMAIL="${CONFIG_DATA[email]:-}"
+                [[ -n "${CA_EMAIL}" ]] || return 1
+                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')" || return 1
+                if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+                    return 1
+                fi
+            fi
+            # 自动申请 SSL 证书。安装或签发任一步失败都进入下方统一
+            # 回滚分支，恢复旧站点配置。
+            if handler_ssl_install &&
+                exec_ssl '--issue' "--domain=${new_domain}"; then
+                cert_ok=true
+            fi
+        fi
+    fi
+    if [[ "${cert_ok}" == true ]]; then
+        # 设置证书目录权限，确保 nginx worker 可读
+        if ! validate_tls_certificate_pair "${cert_dir}/fullchain.pem" "${cert_dir}/privkey.pem" ||
+            ! certificate_matches_server_name "${cert_dir}/fullchain.pem" "${new_domain}"; then
+            cert_ok=false
+            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
+        elif ! set_nginx_certificate_permissions "${cert_dir}"; then
+            cert_ok=false
+            log_error "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
+        elif ! ln -sfn \
+            "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" \
+            "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf"; then
+            cert_ok=false
+            log_error "$(t ".${CUR_FILE}.nginx.path_sync_fail")" >&2
+        fi
+    fi
+    if [[ "${cert_ok}" != true ]]; then
+        return 1
+    fi
+    # 更新脚本配置中的域名和该站点独立的证书来源。
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" '.nginx[$key] = $domain')" || return 1
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
+        --arg key "${target_domain}" \
+        --arg hostname "${new_domain}" \
+        --arg source "${cert_source_reply}" \
+        --arg fullchain "${cached_fullchain}" \
+        --arg privkey "${cached_privkey}" '
+        .nginx.certificates //= {} |
+        .nginx.certificates[$key] = {hostname:$hostname,source:$source,fullchain:$fullchain,privkey:$privkey} |
+        del(.nginx.certSource,.nginx.certFullchain,.nginx.certPrivkey)
+    ')" || return 1
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.target = $domain else . end')" || return 1
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.serverNames = [$domain] else . end')" || return 1
+    # SNI and CDN-with-Nginx both need the stream proxy to own public TCP 443.
+    # CDN direct-to-Xray deliberately omits it because Xray owns 443 itself.
+    if [[ "${CONFIG_TAG,,}" == "sni" ||
+        ( "${CONFIG_TAG,,}" == "cdn" && "$(get_cdn_backend)" == "nginx" ) ]]; then
+        local stream_temp
+        stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
+            return 1
+        }
+        if ! remove_change_domain_transaction_target \
+                "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
+            ! render_nginx_stream_config "${stream_temp}" ||
+            ! mv -f -- "${stream_temp}" \
+                "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
+            rm -f -- "${stream_temp}"
+            return 1
+        fi
+    else
+        if ! remove_change_domain_transaction_target \
+            "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n'; then
+            return 1
+        fi
+    fi
+    # 将更新后的脚本配置写入文件
+    if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+        return 1
+    fi
+    # 如果仅更新域名
+    if [[ "${CONFIG_DATA['only-change-domain']:-n}" =~ ^[Yy]$ ]]; then
+        local old_site_snapshot="${transaction_dir}/root/sites-available/${old_domain}.conf"
+        if [[ -z "${old_domain}" ||
+            ! -f "${old_site_snapshot}" ||
+            -L "${old_site_snapshot}" ]] ||
+            ! remove_change_domain_transaction_target \
+                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" 'n' ||
+            ! cp -a -- "${old_site_snapshot}" \
+                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
+            return 1
+        fi
+        local site_temp
+        site_temp="$(mktemp "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf.tmp.XXXXXX")" || {
+            return 1
+        }
+        if ! render_managed_site_domain \
+            "${old_site_snapshot}" "${site_temp}" "${new_domain}" ||
+            ! mv -f -- "${site_temp}" \
+                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
+            rm -f -- "${site_temp}"
+            return 1
+        fi
+        # 创建从 available 到 enabled 的软链接
+        if ! ln -sfn \
+            "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" \
+            "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf"; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+function rollback_change_domain_transaction() {
+    local transaction_dir="$1" restore_nginx="$2" result=0
+    local copy='' runtime_safe=1 script_safe=1
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]]; then
+        [[ "$(runtime_guard_file_digest "${XRAY_CONFIG_PATH}")" == "${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}" ]] || runtime_safe=0
+        [[ "$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")" == "${_XRAY_RUNTIME_GUARD_SCRIPT_DIGEST}" ]] || script_safe=0
+    fi
+    if [[ "${runtime_safe}" != 1 || "${script_safe}" != 1 ]]; then
+        runtime_guard_error 'configuration changed during rollback / 回滚时发现外部配置变更'
+        result=1
+    fi
+    restore_change_domain_transaction "${transaction_dir}" "${script_safe}" || result=1
+    if [[ -f "${transaction_dir}/runtime.json" && "${runtime_safe}" == 1 ]]; then
+        if ! copy="$(mktemp "${XRAY_CONFIG_PATH}.restore.XXXXXX")" ||
+            ! cp -p -- "${transaction_dir}/runtime.json" "${copy}" ||
+            ! mv -f -- "${copy}" "${XRAY_CONFIG_PATH}"; then
+            [[ -z "${copy}" ]] || rm -f -- "${copy}"
+            result=1
+        fi
+    fi
+    if [[ "${result}" -eq 0 && "${restore_nginx}" == y ]]; then
+        if [[ "${apply_runtime:-}" == apply ]]; then
+            handler_restore_configured_web_backend || result=1
+            if [[ "${nginx_active}" == 1 ]]; then
+                handler_nginx_start recover || result=1
+                if [[ "${nginx_enabled}" == 0 ]]; then
+                    systemctl -q disable nginx || result=1
+                fi
+            else
+                restore_nginx_service_state 0 "${nginx_enabled}" || result=1
+            fi
+            if [[ "${xray_attempted}" == 1 ]]; then
+                handler_restart refresh "${xray_active}" "${xray_enabled}" || result=1
+            fi
+            handler_restore_certificate_renewal_hooks || result=1
+        else
+            handler_nginx_restart || result=1
+        fi
+    fi
+    if [[ "${result}" -eq 0 ]]; then
+        cleanup_change_domain_transaction "${transaction_dir}" || result=1
+    fi
+    if [[ "${result}" -ne 0 ]]; then
+        echo "Change-domain rollback failed; transaction retained at: ${transaction_dir}" >&2
+    fi
+    return "${result}"
+}
+
+function apply_domain_transaction() (
+    local transaction_dir='' nginx_attempted=n xray_attempted=0
+    local xray_active=0 xray_enabled=0 nginx_active=0 nginx_enabled=0
+
+    function finish_domain_transaction() {
+        local status="$1"
+        txn_finish_enter ignore
+        if txn_should_rollback; then
+            rollback_change_domain_transaction "${transaction_dir}" "${nginx_attempted}" || status=1
+        elif [[ -n "${transaction_dir}" ]] && ! cleanup_change_domain_transaction "${transaction_dir}"; then
+            echo "Change-domain cleanup failed. Recovery files retained at ${transaction_dir}" >&2
+        fi
+        exit "${status}"
+    }
+
+    txn_begin finish_domain_transaction
+    transaction_dir="$(create_change_domain_transaction "${old_domain}" "${new_domain}")" || return 1
+    if [[ "${apply_runtime}" == apply ]]; then
+        runtime_guard_assert_current || return 1
+        [[ -f "${XRAY_CONFIG_PATH}" && ! -L "${XRAY_CONFIG_PATH}" ]] || return 1
+        cp -p -- "${XRAY_CONFIG_PATH}" "${transaction_dir}/runtime.json" || return 1
+        systemctl -q is-active xray && xray_active=1
+        systemctl -q is-enabled xray && xray_enabled=1
+        systemctl -q is-active nginx && nginx_active=1
+        systemctl -q is-enabled nginx && nginx_enabled=1
+    fi
+    txn_mark_mutation
+    stage_domain_files || return 1
+    if [[ "${apply_runtime}" == apply ]]; then
+        # Validate and commit the Xray pair before exposing the new Nginx site.
+        handler_xray_config 1 || return 1
+        nginx_attempted=y
+        if [[ "${CONFIG_DATA[only-change-domain]:-n}" =~ ^[Yy]$ ]]; then
+            handler_nginx_restart || return 1
+        else
+            handler_web "$(jq -r '.nginx.web // "normal"' <<<"${SCRIPT_CONFIG}")" n || return 1
+        fi
+        xray_attempted=1
+        handler_restart refresh "${xray_active}" "${xray_enabled}" || return 1
+        handler_restore_certificate_renewal_hooks || return 1
+        runtime_guard_assert_current || return 1
+    elif [[ "${restart_nginx}" != n ]]; then
+        nginx_attempted=y
+        handler_nginx_restart || return 1
+    fi
+    txn_commit
+    # Stopping renewal or deleting an old deployed certificate is irreversible.
+    if [[ -n "${old_domain}" && ( "${stop_cert_service}" == y || "${apply_runtime}" == apply ) ]] &&
+        acme_manages_certificate "${old_domain}"; then
+        if [[ "${old_domain}" != "${new_domain}" ]]; then
+            cleanup_acme_certificate_if_unused "${old_domain}" y || log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+        elif [[ "${cert_source_reply}" == 2 ]]; then
+            cleanup_acme_certificate_if_unused "${old_domain}" n || log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+        fi
+    fi
+    return 0
+)
+
+# Standalone management passes "apply". During protocol installation the
+# outer installation journal activates all sites and the runtime together.
 function handler_change_domain() {
     # 获取 XHTTP PATH
     local XHTTP_PATH CONFIG_TAG
@@ -6940,415 +7291,37 @@ function handler_change_domain() {
             return 1
         fi
     fi
-    local transaction_dir
-    if ! transaction_dir="$(
-        create_change_domain_transaction "${old_domain}" "${new_domain}"
-    )"; then
+    local apply_runtime="${4:-}" cert_source_reply='' cached_fullchain='' cached_privkey='' cert_reuse_choice=''
+    if ! nginx_site_can_replace "${old_domain}" || ! nginx_site_can_replace "${new_domain}"; then
+        log_error "$(t '.nginx.ownership_conflict')" >&2
         return 1
     fi
-    if [[ "${target_domain}" == 'cdnDown' && -z "${new_domain}" ]]; then
-        if [[ -n "${old_domain}" ]] && {
-            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
-            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n';
-        }; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
+    if [[ "${apply_runtime}" == apply ]]; then
+        require_managed_nginx || return 1
+        runtime_guard_preflight || return 1
+        if jq -e '(.xray.warp | tonumber?) == 1' <<<"${SCRIPT_CONFIG}" >/dev/null &&
+            ! obtain_warp_endpoint >/dev/null; then
+            log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
             return 1
         fi
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '
-            .nginx.certificates //= {} |
-            .nginx.cdnDown = "" |
-            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
-            .xray.cdnDownCertHostname = "" |
-            .xray.cdnDownCertSource = "" |
-            .xray.cdnDownCertFullchain = "" |
-            .xray.cdnDownCertPrivkey = ""
-        ')"
-        # Removing the downlink site must also remove its public SNI map
-        # entry; otherwise it keeps reaching the uplink/default TLS site.
-        if [[ "${CONFIG_TAG,,}" == 'cdn' && "$(get_cdn_backend)" == 'nginx' ]]; then
-            local downlink_stream_temp
-            downlink_stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
-                rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            }
-            if ! render_nginx_stream_config "${downlink_stream_temp}" ||
-                ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
-                ! mv -f -- "${downlink_stream_temp}" "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
-                rm -f -- "${downlink_stream_temp}"
-                rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ "${restart_nginx}" != 'n' ]] && ! handler_nginx_restart; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ -n "${old_domain}" && "${stop_cert_service}" == 'y' ]] && acme_manages_certificate "${old_domain}"; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'y' || true
-        fi
-        cleanup_change_domain_transaction "${transaction_dir}" || return 1
-        return 0
     fi
-    local site_conf="${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"
-    local template_domain="${target_domain}"
-    [[ "${target_domain}" == 'cdnDown' ]] && template_domain='cdn'
-    local manage_site_conf="y"
-    # 完整安装必须按当前模式重建站点。否则从 SNI 切换到 CDN 时会继续使用
-    # Unix Socket 监听配置，看起来仍像 SNI 模式。
-    if [[ -e "${site_conf}" && "${stop_cert_service}" != "n" ]]; then
-        manage_site_conf="n"
+    if [[ -n "${new_domain}" ]]; then
+        read_domain_certificate_inputs || return 1
+    elif [[ "${target_domain}" != cdnDown ]]; then
+        return 1
     fi
-    if [[ "${manage_site_conf}" == "y" ]]; then
-        if [[ -n "${old_domain}" ]]; then
-            if ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
-                ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n'; then
-                rollback_change_domain_transaction \
-                    "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        if [[ "${new_domain}" != "${old_domain}" ]]; then
-            if ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" 'n' ||
-                ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf" 'n'; then
-                rollback_change_domain_transaction \
-                    "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        # 复制站点配置模板到 available 目录
-        if ! cp -f \
-                "${CONFIG_DIR}/nginx/conf/sites-available/${template_domain}.example.com.conf" \
-                "${site_conf}" ||
-        # 替换配置文件中的 example.com 为实际域名
-            ! sed -i "s|example.com|${new_domain}|g" "${site_conf}" ||
-        # 替换配置文件中的 /yourpath 为 xhttp path
-            ! sed -i "s|/yourpath|${XHTTP_PATH}|g" "${site_conf}"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ "${CONFIG_TAG,,}" == "cdn" && ( "${target_domain}" == "cdn" || "${target_domain}" == "cdnDown" ) ]]; then
-            # CDN sites share the Xray Unix socket. Keep that listener and add
-            # the domain name; converting both sites to listen 443 creates
-            # duplicate listen options when an optional downlink is enabled.
-            # Nginx accepts the socket options (ssl/backlog/proxy_protocol)
-            # only on the first server block. A second server block that
-            # repeats the options is rejected as "duplicate listen options"
-            # for the Unix socket, even when the options are identical. Keep
-            # the full options on the uplink site and use a bare listen on the
-            # downlink site; the shared socket retains SSL/PROXY settings.
-            if [[ "${target_domain}" == "cdnDown" ]]; then
-                if ! sed -i -E \
-                    's|^([[:space:]]*listen[[:space:]]+)unix:/dev/shm/nginx/cdn_to_nginx\.sock[[:space:]]+ssl[^;]*;|\1unix:/dev/shm/nginx/cdn_to_nginx.sock;|' \
-                    "${site_conf}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                fi
-            fi
-            if ! grep -q "server_name" "${site_conf}"; then
-                if ! sed -i "/^[[:space:]]*server[[:space:]]*{/a\\    server_name               ${new_domain};" "${site_conf}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                fi
-            fi
-        fi
-    fi
-    # 创建从 available 到 enabled 的软链接
-    local cert_source_reply="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].source // ""')"
-    local cached_hostname="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].hostname // ""')"
-    local cached_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].fullchain // ""')"
-    local cached_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].privkey // ""')"
-
-    # 证书缓存只属于它签发时使用的主机名，不能按 SNI/CDN 角色盲目复用。
-    if [[ "${cached_hostname}" != "${new_domain}" ]]; then
-        cert_source_reply=''
-        cached_fullchain=''
-        cached_privkey=''
-    fi
-    if [[ "${target_domain}" == 'cdnDown' && -z "${cert_source_reply}" ]]; then
-        local uplink_cert_source uplink_fullchain uplink_privkey
-        uplink_cert_source="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.source // ""')"
-        uplink_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.fullchain // ""')"
-        uplink_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.certificates.cdn.privkey // ""')"
-        if [[ "${uplink_cert_source}" == '2' ]] &&
-            validate_cdn_direct_certificate "${uplink_fullchain}" "${uplink_privkey}" "${new_domain}"; then
-            cert_source_reply='2'
-            cached_fullchain="${uplink_fullchain}"
-            cached_privkey="${uplink_privkey}"
-        fi
-    fi
-
-    while [[ ! "${cert_source_reply}" =~ ^[12]$ ]]; do
-        if [[ -n "${cert_source_reply}" ]]; then
-            log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
-        fi
-        local cert_prompt_key='prompt_cdn'
-        if [[ "${CONFIG_TAG,,}" == 'sni' && "${target_domain}" == 'domain' ]]; then
-            cert_prompt_key='prompt_sni_domain'
-        elif [[ "${CONFIG_TAG,,}" == 'sni' ]]; then
-            cert_prompt_key='prompt_sni_cdn'
-        elif [[ "${target_domain}" == 'cdnDown' ]]; then
-            cert_prompt_key='prompt_cdn_down'
-        fi
-        log_config "$(t ".${CUR_FILE}.cert_source.${cert_prompt_key}")" >&2
-        cert_source_reply="$(read_line_or_abort)" || return 1
-        cert_source_reply="${cert_source_reply:-1}"
-    done
-    local cert_ok=false
-    if [[ "${cert_source_reply}" == "2" ]]; then
-        local cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
-        local user_fullchain="${cached_fullchain}"
-        local user_privkey="${cached_privkey}"
-        if [[ -z "${user_fullchain}" || -z "${user_privkey}" || ! -r "${user_fullchain}" || ! -r "${user_privkey}" ]]; then
-            while true; do
-                log_config "$(t ".${CUR_FILE}.cert_source.fullchain")" >&2
-                user_fullchain="$(read_line_or_abort)" || return 1
-                user_fullchain="$(echo "${user_fullchain}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                [[ -z "${user_fullchain}" ]] && continue
-                if [[ ! -r "${user_fullchain}" ]]; then
-                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-                    continue
-                fi
-                break
-            done
-            while true; do
-                log_config "$(t ".${CUR_FILE}.cert_source.privkey")" >&2
-                user_privkey="$(read_line_or_abort)" || return 1
-                user_privkey="$(echo "${user_privkey}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                [[ -z "${user_privkey}" ]] && continue
-                if [[ ! -r "${user_privkey}" ]]; then
-                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-                    continue
-                fi
-                break
-            done
-        fi
-        cached_fullchain="${user_fullchain}"
-        cached_privkey="${user_privkey}"
-        if install_custom_nginx_certificate_pair \
-            "${user_fullchain}" "${user_privkey}" \
-            "${new_domain}" "${cert_dir}"; then
-            cert_ok=true
+    apply_domain_transaction || return 1
+    SCRIPT_CONFIG="$(jq -e . "${SCRIPT_CONFIG_PATH}")" || return 1
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]]; then
+        if [[ "${apply_runtime}" == apply ]]; then
+            runtime_guard_disarm
         else
-            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
-        fi
-        if [[ "${cert_ok}" == true ]]; then
-            log_info "$(t ".${CUR_FILE}.cert_source.install_ok")" >&2
+            runtime_guard_refresh_script_digest || return 1
         fi
     fi
-    if [[ "${cert_source_reply}" == "2" && "${cert_ok}" != true ]]; then
-        log_error "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-    fi
-    if [[ "${cert_source_reply}" != "2" && "${cert_ok}" != true ]]; then
-        local CA_EMAIL="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.ca')"
-        # 非首次安装时，检测已有证书并询问用户
-        local cert_reuse_choice
-        cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
-
-        if [[ "${cert_reuse_choice}" != "new" ]]; then
-            # 用户选择复用已有证书
-            log_info "$(t ".${CUR_FILE}.cert_reuse.reusing") ${cert_reuse_choice}" >&2
-            local src_cert_dir="${NGINX_CONFIG_DIR}/certs/${cert_reuse_choice}"
-            local dst_cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
-            local managed_reuse_domain=''
-            managed_reuse_domain="$(acme_main_domain_for_name "${cert_reuse_choice}" 2>/dev/null || true)"
-            if [[ -n "${managed_reuse_domain}" ]]; then
-                if install_acme_nginx_certificate \
-                    "${managed_reuse_domain}" "${new_domain}" "${dst_cert_dir}"; then
-                    cert_ok=true
-                fi
-            elif [[ "${cert_reuse_choice}" == "${new_domain}" &&
-                -f "${dst_cert_dir}/fullchain.pem" &&
-                -f "${dst_cert_dir}/privkey.pem" ]]; then
-                cert_ok=true
-            elif [[ "${cert_reuse_choice}" != "${new_domain}" ]]; then
-                if install_custom_nginx_certificate_pair \
-                    "${src_cert_dir}/fullchain.pem" \
-                    "${src_cert_dir}/privkey.pem" \
-                    "${new_domain}" "${dst_cert_dir}"; then
-                    cert_ok=true
-                fi
-            fi
-            if [[ "${cert_ok}" != true ]]; then
-                log_error "$(t ".${CUR_FILE}.hy2_cert.apply_fail")" >&2
-            fi
-            if [[ "${cert_ok}" == true ]]; then
-                log_info "$(t ".${CUR_FILE}.cert_reuse.reuse_ok")" >&2
-            fi
-        else
-            # 用户选择重新申请证书
-            # 如果 CA 邮箱为空，则读取邮箱
-            if [[ -z "${CA_EMAIL}" ]]; then
-                exec_read 'email' || {
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                }
-                CA_EMAIL="${CONFIG_DATA['email']}"
-                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
-                if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                fi
-            fi
-            # 自动申请 SSL 证书。安装或签发任一步失败都进入下方统一
-            # 回滚分支，恢复旧站点配置。
-            if handler_ssl_install &&
-                exec_ssl '--issue' "--domain=${new_domain}"; then
-                cert_ok=true
-            fi
-        fi
-    fi
-    if [[ "${cert_ok}" == true ]]; then
-        # 设置证书目录权限，确保 nginx worker 可读
-        local cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
-        if ! validate_tls_certificate_pair "${cert_dir}/fullchain.pem" "${cert_dir}/privkey.pem" ||
-            ! certificate_matches_server_name "${cert_dir}/fullchain.pem" "${new_domain}"; then
-            cert_ok=false
-            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
-        elif ! set_nginx_certificate_permissions "${cert_dir}"; then
-            cert_ok=false
-            log_error "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-        elif ! ln -sfn \
-            "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" \
-            "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf"; then
-            cert_ok=false
-            log_error "$(t ".${CUR_FILE}.nginx.path_sync_fail")" >&2
-        fi
-    fi
-    if [[ "${cert_ok}" != true ]]; then
-        rollback_change_domain_transaction \
-            "${transaction_dir}" "${restart_nginx}" || true
-        return 1
-    fi
-    # 更新脚本配置中的域名和该站点独立的证书来源。
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" '.nginx[$key] = $domain')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
-        --arg key "${target_domain}" \
-        --arg hostname "${new_domain}" \
-        --arg source "${cert_source_reply}" \
-        --arg fullchain "${cached_fullchain}" \
-        --arg privkey "${cached_privkey}" '
-        .nginx.certificates //= {} |
-        .nginx.certificates[$key] = {hostname:$hostname,source:$source,fullchain:$fullchain,privkey:$privkey} |
-        del(.nginx.certSource,.nginx.certFullchain,.nginx.certPrivkey)
-    ')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${old_domain}" 'if $key == "domain" then del(.target[$key]) else . end')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.target = $domain else . end')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.serverNames = [$domain] else . end')"
-    # SNI and CDN-with-Nginx both need the stream proxy to own public TCP 443.
-    # CDN direct-to-Xray deliberately omits it because Xray owns 443 itself.
-    if [[ "${CONFIG_TAG,,}" == "sni" ||
-        ( "${CONFIG_TAG,,}" == "cdn" && "$(get_cdn_backend)" == "nginx" ) ]]; then
-        local stream_temp
-        stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        }
-        if ! remove_change_domain_transaction_target \
-                "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
-            ! render_nginx_stream_config "${stream_temp}" ||
-            ! mv -f -- "${stream_temp}" \
-                "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
-            rm -f -- "${stream_temp}"
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-    else
-        if ! remove_change_domain_transaction_target \
-            "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n'; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-    fi
-    # 将更新后的脚本配置写入文件
-    if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-        rollback_change_domain_transaction \
-            "${transaction_dir}" "${restart_nginx}" || true
-        return 1
-    fi
-    # 如果仅更新域名
-    if [[ "${CONFIG_DATA['only-change-domain']:-n}" =~ ^[Yy]$ ]]; then
-        local old_site_snapshot="${transaction_dir}/root/sites-available/${old_domain}.conf"
-        if [[ -z "${old_domain}" ||
-            ! -f "${old_site_snapshot}" ||
-            -L "${old_site_snapshot}" ]] ||
-            ! remove_change_domain_transaction_target \
-                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" 'n' ||
-            ! cp -a -- "${old_site_snapshot}" \
-                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        local site_temp
-        site_temp="$(mktemp "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf.tmp.XXXXXX")" || {
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        }
-        if ! render_managed_site_domain \
-            "${old_site_snapshot}" "${site_temp}" "${new_domain}" ||
-            ! mv -f -- "${site_temp}" \
-                "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
-            rm -f -- "${site_temp}"
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        # 创建从 available 到 enabled 的软链接
-        if ! ln -sfn \
-            "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" \
-            "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-    fi
-    if [[ "${restart_nginx}" != 'n' ]]; then
-        if ! handler_nginx_restart; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-    fi
-
-    if [[ -n "${old_domain}" && "${stop_cert_service}" == 'y' ]] &&
-        acme_manages_certificate "${old_domain}"; then
-        if [[ "${old_domain}" != "${new_domain}" ]]; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'y' ||
-                true
-        elif [[ "${cert_source_reply}" == '2' ]]; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'n' ||
-                true
-        fi
-    fi
-    if ! cleanup_change_domain_transaction "${transaction_dir}"; then
-        echo "Change-domain transaction cleanup failed; retained at: ${transaction_dir}" >&2
-        return 1
-    fi
+    return 0
 }
 
-# =============================================================================
-# 函数名称: handler_renew_ssl
-# 功能描述: 强制续期所有由 acme.sh 管理的 SSL 证书。
-# 参数: 无
-# 返回值: 无 (通过文件操作和调用其他脚本执行)
-# =============================================================================
 function handler_renew_ssl() {
     local config_tag consumer_lines managed_domain consumer server_name target_dir domain_key
     local -A prepared_domains=()
@@ -7991,6 +7964,8 @@ function handler_reverse_share() {
 # 返回值: 无 (通过调用一系列处理器函数执行完整安装流程)
 # =============================================================================
 function handler_quick_install() {
+    local transition=''
+    current_protocol_uses_nginx && transition=from-nginx
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
     # Legacy quick installs still collect both post-quantum choices together,
     # before any package installation output begins.
@@ -8031,7 +8006,7 @@ function handler_quick_install() {
         handler_xray_config 1 || return 1
     fi
     # 重启 Xray 服务
-    handler_restart || return 1
+    handler_restart "${transition}" || return 1
     handler_restore_certificate_renewal_hooks || return 1
     # 显示分享链接
     handler_share || return 1
@@ -8096,7 +8071,8 @@ function main() {
         fi
         ;;
     --cleanup-cdn-down) handler_cleanup_stale_cdn_down "$@" ;;
-    --recover-runtime) handler_recover_runtime_services ;; # 按当前运行配置恢复服务
+    --release-managed-nginx) handler_nginx_stop ;;
+    --recover-runtime) handler_recover_runtime_services "$@" ;; # 按当前运行配置恢复服务
     --deploy-acme-certificate) handler_deploy_acme_certificate "$@" ;;
     --restore-certificate-hooks) handler_restore_certificate_renewal_hooks ;;
     --script-config)
@@ -8136,14 +8112,7 @@ function main() {
             log_error "$(t ".${CUR_FILE}.cdn_direct.use_reconfigure")" >&2
             return 1
         fi
-        handler_change_domain "$1" || return 1 # 处理域名配置
-        handler_xray_config || return 1         # 更新 Xray 配置
-        handler_restart || return 1             # 重启 Xray
-        handler_restore_certificate_renewal_hooks || return 1
-        if ! [[ "${CONFIG_DATA['only-change-domain'],,}" == "y" ]]; then
-            # 还原 Web 服务
-            handler_web "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.web')" || return 1
-        fi
+        handler_change_domain "$1" y y apply
         ;;                                      # 更改域名
     --renew-certificate) handler_renew_ssl ;;   # 强制证书续签
     --web) handler_web "$1" ;;                  # 配置 Web 服务
@@ -8171,7 +8140,7 @@ function main() {
         ;;                        # 修改 Xray 端口
     --start) handler_start ;;     # 启动 Xray
     --stop) handler_stop ;;       # 停止 Xray
-    --restart) handler_restart ;; # 重启 Xray
+    --restart) handler_restart "$@" ;; # 重启 Xray
     esac
 }
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from test_service_audit import ROOT
 
 
-class StateTransitions(unittest.TestCase):
+class HandlerCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="xray-state-transitions-")
         self.addCleanup(temp.cleanup)
@@ -38,6 +38,8 @@ log_warn() { echo "$1" >&2; }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+
+class StateTransitions(HandlerCase):
     def test_nginx_paths_and_stream_one_cdn_selection(self):
         self.run_handler("""
 for path in /./ /a/../ /a/./b/ /../a/; do

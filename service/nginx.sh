@@ -67,6 +67,7 @@ source "${PROJECT_ROOT}/lib/system.sh"
 # 事务调度骨架（trap 注册 / 信号码 / 提交与回滚标记）与 core/main.sh、
 # service/ssl.sh 共用，见 lib/transaction.sh。
 source "${PROJECT_ROOT}/lib/transaction.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 
 # 创建一个唯一的临时目录用于编译工作，并在脚本退出时清理
 # 如果创建失败则退出脚本
@@ -652,7 +653,7 @@ CONFEOF
 function reload_nginx_after_binary_update() {
     local nginx_was_active="${1:-0}"
 
-    "${NGINX_PATH}/sbin/nginx" -t || return 1
+    "${NGINX_PATH}/sbin/nginx" -t -c "${NGINX_PATH}/conf/nginx.conf" || return 1
     if [[ "${nginx_was_active}" -eq 1 ]]; then
         systemctl restart nginx
     fi
@@ -857,12 +858,12 @@ function source_update() {
 # =============================================================================
 function purge_nginx() {
     print_info "$(t '.nginx.purge.start_purge')"
-    systemctl stop nginx                     # 停止 Nginx 服务
-    rm -rf "${NGINX_PATH}"                   # 删除安装目录
-    rm -rf /usr/sbin/nginx                   # 删除软链接
-    rm -rf /etc/systemd/system/nginx.service # 删除 systemd 服务文件
-    rm -rf "${NGINX_LOG_PATH}"               # 删除日志目录
-    systemctl daemon-reload                  # 重新加载 systemd 配置
+    systemctl stop nginx || return 1
+    systemctl disable nginx || return 1
+    rm -rf -- "${NGINX_PATH}" || return 1
+    rm -f -- /usr/sbin/nginx /etc/systemd/system/nginx.service /etc/tmpfiles.d/xray-nginx-shm.conf || return 1
+    # /var/log/nginx 可能还包含其他实例的日志，保留它。
+    systemctl daemon-reload || return 1
     print_info "$(t '.nginx.purge.purged')"
 }
 
@@ -932,6 +933,7 @@ EOF
 
     # 使用 here document 创建服务文件内容
     cat >/etc/systemd/system/nginx.service <<EOF
+# Managed by Xray-script
 [Unit]
 Description=The NGINX HTTP and reverse proxy server
 After=syslog.target network-online.target remote-fs.target nss-lookup.target
@@ -946,11 +948,11 @@ ExecStartPre=/usr/bin/install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx
 ExecStartPre=/usr/bin/install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx/tcmalloc
 ExecStartPre=/bin/rm -f /dev/shm/nginx/default_backend.sock /dev/shm/nginx/cdn_to_nginx.sock /dev/shm/nginx/xray_reality_to_nginx.sock
 # 测试配置文件
-ExecStartPre=/usr/sbin/nginx -t -q -g 'daemon on; master_process on;'
+ExecStartPre=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -t -q -g 'daemon on; master_process on;'
 # 启动 Nginx
-ExecStart=/usr/sbin/nginx -g 'daemon on; master_process on;'
+ExecStart=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -g 'daemon on; master_process on;'
 # 重载 Nginx
-ExecReload=/usr/sbin/nginx -g 'daemon on; master_process on;' -s reload
+ExecReload=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -g 'daemon on; master_process on;' -s reload
 # 停止 Nginx
 ExecStop=/bin/kill -s QUIT \$MAINPID
 TimeoutStopSec=5
@@ -1064,6 +1066,11 @@ function main() {
     # 根据解析出的 action 执行相应的操作。
     # 系统版本检查只挡编译/安装：--help、--purge、--service-config 在不被支持的
     # 系统上仍应可用，否则用户连卸载旧 Nginx 都做不到。
+    case "${action}" in
+    install) require_managed_nginx install || return 1 ;;
+    purge) require_managed_nginx owned || return 1 ;;
+    service-config | update) require_managed_nginx || return 1 ;;
+    esac
     case "${action}" in
     install)
         check_os

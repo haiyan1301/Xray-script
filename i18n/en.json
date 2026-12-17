@@ -802,6 +802,7 @@
     }
   },
   "nginx": {
+    "ownership_conflict": "Cannot verify the managed Nginx executable, configuration or service unit. Check for a conflicting installation before continuing.",
     "compile": {
       "install_deps": "Installing compilation dependencies...",
       "fetch_versions": "Fetching the latest Nginx version; BoringSSL uses the main branch.",

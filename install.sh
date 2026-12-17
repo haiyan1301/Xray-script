@@ -580,6 +580,7 @@ function validate_xray_script_archive() {
         'lib/firewall.sh'
         'lib/cert.sh'
         'lib/transaction.sh'
+        'lib/nginx.sh'
         'lib/protocols.sh'
         'lib/relay.sh'
         'lib/relay-menu.sh'

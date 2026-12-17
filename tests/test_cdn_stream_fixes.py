@@ -39,6 +39,7 @@ class CdnStreamFixTests(unittest.TestCase):
         prefix = (
             f"source {shlex.quote(str(ROOT / 'lib/common.sh'))}\n"
             f"source {shlex.quote(str(ROOT / 'lib/protocols.sh'))}\n"
+            f"source {shlex.quote(str(ROOT / 'lib/nginx.sh'))}\n"
             + definitions("core/handler.sh", "get_cdn_backend", "render_nginx_stream_config")
         )
         if transaction:
@@ -55,6 +56,9 @@ class CdnStreamFixTests(unittest.TestCase):
                 "_change_domain_invalid",
                 "create_change_domain_transaction",
                 "rollback_change_domain_transaction",
+                "read_domain_certificate_inputs",
+                "stage_domain_files",
+                "apply_domain_transaction",
                 "handler_change_domain",
             )
         return subprocess.run(

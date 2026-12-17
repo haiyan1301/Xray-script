@@ -802,6 +802,7 @@
     }
   },
   "nginx": {
+    "ownership_conflict": "无法确认 Nginx 二进制、配置或服务单元由本脚本管理。已停止操作，请保留现有服务并检查冲突。",
     "compile": {
       "install_deps": "正在安装编译依赖项...",
       "fetch_versions": "检索 Nginx 最新版本，BoringSSL 使用 main 分支。",
