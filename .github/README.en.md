@@ -70,15 +70,17 @@
 1. If the installation is successful but does not work properly, please check whether the server port is open. You can verify port accessibility through `https://tcp.ping.pe/ip:port`
 2. For automatic CDN/SNI certificates, open HTTP(80) and HTTPS(443) and temporarily disable CDN proxying. Certificate failure stops the flow before an unusable runtime config is generated
 3. HY2 uses UDP. Open the selected UDP port in both the host firewall and provider security group
-4. The Nginx CDN backend rebuilds its managed site. The direct Xray backend stops and disables Nginx, removes its auto-update job, then lets Xray listen on 443 to save memory and background processes
+4. Switching from managed Nginx to the direct Xray backend disables the managed web service and its update job. Xray then listens on port 443.
 5. Direct Xray CDN requires an HTTPS origin mode (Cloudflare Full or Full (strict), never Flexible). Enable HTTP/2/gRPC at the CDN for streaming XHTTP, and restrict origin port 443 to CDN source IPs in the VPS firewall/security group where possible. This mode has no camouflage site or Cloudreve
 6. For upstream/downstream separation details, see [XHTTP: Beyond REALITY][XHTTP] and [xhttp 五合一配置][xhttp 五合一配置]
 7. When using SNI to obtain a certificate and encountering the error ["Could not get nonce, let's try again"], please check the [ZeroSSL Status Page](https://status.zerossl.com/) . It is highly likely that ZeroSSL's "Free ACME Service" is experiencing "Service disruption" or "Service outage"
 8. WARP Proxy notes:
    1. 【"Manage Configuration"】 -> 【"Custom Routing"】 -> 【"Enable/Disable WARP Proxy"】 toggles WARP. Disabling keeps existing WARP routing rules (they take effect again after re-enabling) and changes the container restart policy to manual so host/Docker restarts will not bring it back.
-   2. 【"Reset WARP Proxy"】 rebuilds the image and container. By default it **keeps the current WARP registration identity** (rebuild only); choosing re-registration will try to deregister the old device and register a new one, so avoid doing it frequently.
+   2. Reset keeps the current registration by default. Re-registration isolates the old data and waits for the replacement and Xray configuration to commit before attempting to retire the old device. A warning indicates that the old device may still be registered. When WARP is off, reset verifies that the replacement is stopped with automatic restart disabled.
    3. After a script upgrade, the first WARP enable automatically detects the image content fingerprint and rebuilds the image/container if needed (registration data is kept), so new container startup logic takes effect without a manual reset.
    4. WARP proxy mode only supports TCP; UDP traffic (QUIC, games, etc.) is not guaranteed to work.
+   5. WARP reserves `127.0.0.1:40001/tcp`. Choose a different TCP inbound port. Blocking takes precedence over overlapping WARP routes regardless of relay mode. WARP and routing changes preserve Xray's running and boot states.
+   6. If initial registration times out, the container may still be registering while routing stays off. Check `docker logs --tail 100 xray-script-warp`, then enable WARP again once ready. To cancel or retry an incomplete stop, confirm routing is off and run `bash service/docker.sh --disable-warp` in the installation directory.
 9. Version v2026.07.28 fixes Nginx CDN path drift, VLESS enc prompts on pure-HY2 multi-node setups, config generation after HY2 certificate failure, ACME email validation, current X25519 output parsing, continuation after service failures, and accidental script self-update downgrades.
 
 ## Share Links
@@ -89,7 +91,7 @@ CDN-only mode uses `.nginx.cdn` for uplink and optional `.nginx.cdnDown` for dow
 
 When `cdnDown` is set, the primary share-link address, SNI, and host still use `.nginx.cdn`. Its URL-encoded XHTTP `extra` gains a `downloadSettings` object whose address, SNI, and host use `.nginx.cdnDown`; it uses port 443, TLS, XHTTP, H2, the Chrome fingerprint, and the same path and mode. Existing XHTTP obfuscation fields are merged into the same object.
 
-`auto` remains supported, but use `packet-up` or `stream-up` when independent uplink/downlink connections are required. `stream-one` does not guarantee separate connections. The Nginx backend creates one TLS site per domain and sends both to the same XHTTP Unix socket. The direct Xray backend keeps one inbound and places one or two certificates in its TLS certificate array for SNI selection. Custom certificates may be separate, or one certificate may be reused if it covers both domains.
+`auto` remains supported, but use `packet-up` or `stream-up` when independent uplink/downlink connections are required. `stream-one` does not support split transports. It cannot be paired with a separate downlink domain. Legacy split CDN configurations export the uplink alone in this mode, and SNI omits the two split links. The Nginx backend creates one TLS site per domain and sends both to the same XHTTP Unix socket. The direct Xray backend keeps one inbound and places one or two certificates in its TLS certificate array for SNI selection. Custom certificates may be separate, or one certificate may be reused if it covers both domains.
 
 Certificate metadata is stored separately under `.nginx.certificates.cdn` / `.nginx.certificates.cdnDown` and, for the direct backend, `.xray.cdnCertHostname/Source/Fullchain/Privkey` / `.xray.cdnDownCertHostname/Source/Fullchain/Privkey`. Clearing the downlink domain also removes its managed site, metadata, and renewal task.
 
@@ -196,7 +198,11 @@ All tested on Vultr instances. Other Debian/Red Hat derivatives might work but a
 
 Manage CDN/SNI domains and certificates under `Manage Configuration -> CDN / SNI Site Management`. Camouflage content is available only with Nginx; direct mode can reconfigure the backend or renew/reload the Xray certificate.
 
-When switching to a protocol other than CDN/SNI, Nginx stops but remains installed. Selecting the direct Xray CDN backend also stops and disables Nginx.
+Leaving the managed Nginx backend disables that service and keeps its files. The installer stops when it detects a system package, an unrelated unit or a systemd drop-in. Check existing sites and port 443 before continuing. Routing and WARP changes leave independent websites alone.
+
+Reinstallation and domain changes preserve the affected sites, certificates and configuration for rollback. If service recovery fails, keep the reported recovery directory private. It can contain private keys. Port 80 supports certificate challenges. Other HTTP requests can be closed by the default site with status 444.
+
+Avoid standalone `.` and `..` segments in XHTTP paths. The Nginx backend also rejects leading dots in path segments, including `/.well-known/`. Paths such as `/v1.2/api/` remain valid.
 
 Installation flow: choose a protocol -> enter applicable routing/block, port, UUID/Short ID, VLESS Encryption, ML-DSA-65, and first-install GitHub proxy settings once -> choose the CDN backend when applicable -> install or reuse Xray -> generate or reuse keys from the saved choices -> only Nginx-backed modes choose camouflage content and install/reuse Nginx -> configure and verify certificates -> generate and validate the configuration -> start services -> print share links.
 
@@ -216,14 +222,11 @@ Installation flow: choose a protocol -> enter applicable routing/block, port, UU
 
 ### Nginx Installation
 
-The prebuilt package is the default. Local source compilation remains available during installation and takes longer.
+The installer checks the release SHA-256, version, required modules and runtime compatibility before installing a prebuilt package. Older artifacts may require a newer glibc. Choose local compilation if prompted. The updated release workflows build on Debian 12.
 
-The advantages of compiling include:
+Manual and scheduled updates retain the build method recorded in `/usr/local/nginx/.xray-script-build.json`. Release updates compare the asset identity and digest. Source updates track the Nginx version, BoringSSL and Brotli revisions and compiler options. Older source installations may need one initial build. Identical output skips replacement and restart.
 
-1. High runtime efficiency (optimized with -O3 during compilation)
-2. Newer software versions
-
-The drawback is that compilation takes a long time.
+The two newest marked successful backups are retained under `/usr/local/nginx/backups/`. Unmarked legacy backups and failed recovery directories remain available for manual review.
 
 ## Installation Paths
 
