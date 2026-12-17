@@ -103,6 +103,79 @@ fi
                     self.assertEqual(json.loads(self.runtime.read_text())["domain"], "new.example.org")
                 self.assertFalse(list(self.work.glob(".change-domain.*")), result.stderr)
 
+    def test_sni_uses_two_distinct_roles_after_split_cdn(self):
+        self.state["nginx"].update(cdnDown="down.example.org")
+        self.state["xray"].update(tag="CDN", cdnDownCertHostname="down.example.org")
+        self.run_handler(r"""
+runtime_guard_preflight() { :; }
+sync() { :; }
+exec_check() { :; }
+exec_generate() {
+    case "$1" in
+        --uuid) echo 11111111-1111-1111-1111-111111111111 ;;
+        --server-names) echo '["www.example.org"]' ;;
+        --short-ids) echo '["1234"]' ;;
+        *) return 9 ;;
+    esac
+}
+CONFIG_DATA[tag]=SNI
+CONFIG_DATA[domain]=www.example.org
+CONFIG_DATA[target]=www.example.org
+CONFIG_DATA[path]=/demo/
+CONFIG_DATA[cdn]=WWW.EXAMPLE.ORG
+cp "$SCRIPT_CONFIG_PATH" "$HOME/before"
+if handler_script_config SNI; then exit 1; fi
+cmp "$SCRIPT_CONFIG_PATH" "$HOME/before" || exit 2
+CONFIG_DATA[cdn]=down.example.org
+handler_script_config SNI || exit 3
+jq -e '.nginx.cdnDown == "" and .nginx.cdn == "down.example.org" and
+       .nginx.certificates.cdnDown.hostname == "" and .xray.cdnDownCertHostname == ""' \
+       "$SCRIPT_CONFIG_PATH" || exit 4
+reset_config_data
+FIELD_VALUE="WWW.EXAMPLE.ORG"
+if field_hook_cdn; then exit 5; fi
+CONFIG_DATA[domain]=DOWN.EXAMPLE.ORG
+if handler_change_domain domain; then exit 6; fi
+""")
+        self.assertEqual(json.loads(self.config.read_text())["nginx"]["domain"], "www.example.org")
+
+    def test_early_acme_failure_restores_the_loaded_site(self):
+        self.run_handler(r"""
+require_managed_nginx() { :; }
+runtime_guard_preflight() { :; }
+systemctl() { return 0; }
+read_domain_certificate_inputs() { cert_source_reply=1; }
+stage_domain_files() {
+    echo changed >"$NGINX_CONFIG_DIR/modules-enabled/stream.conf"
+    return 1
+}
+handler_restore_configured_web_backend() { :; }
+handler_restore_certificate_renewal_hooks() { :; }
+handler_nginx_start() {
+    grep -Fxq 'original stream' "$NGINX_CONFIG_DIR/modules-enabled/stream.conf" &&
+        touch "$HOME/reloaded"
+}
+CONFIG_DATA[domain]=new.example.org
+if handler_change_domain domain y y apply; then exit 1; fi
+test -f "$HOME/reloaded"
+""")
+        self.check_original()
+
+    def test_unit_requires_an_exact_managed_command_pair(self):
+        self.run_handler(r"""
+unit="$HOME/nginx.service"
+for args in "" " -c /usr/local/nginx/conf/nginx.conf"; do
+    command="/usr/sbin/nginx$args -g 'daemon on; master_process on;'"
+    printf '%s\n' 'ExecStartPre=/usr/bin/install -g xray-nginx -d /dev/shm/nginx' \
+        "ExecStart=$command" "ExecReload=$command -s reload" >"$unit"
+    nginx_unit_is_managed "$unit" || exit 1
+    echo 'ExecReload=/bin/false' >>"$unit"
+    if nginx_unit_is_managed "$unit"; then exit 2; fi
+    sed -i '$d;s|/usr/sbin/nginx|/usr/sbin/other|' "$unit"
+    if nginx_unit_is_managed "$unit"; then exit 3; fi
+done
+""")
+
     def test_recovery_validates_then_reloads_a_running_master_and_propagates_failures(self):
         self.run_handler(r"""
 require_managed_nginx() { :; }
@@ -132,7 +205,7 @@ done
 
     def test_unmanaged_service_and_site_cannot_be_overwritten(self):
         foreign = self.available / "new.example.org.conf"
-        foreign.write_text("custom site\n")
+        foreign.write_text("custom site\n# xray_script\n")
         self.run_handler(r"""
 ensure_service_users() { touch "$HOME/service-changed"; }
 systemctl() { touch "$HOME/service-changed"; }
@@ -142,7 +215,7 @@ if handler_nginx_restart; then exit 3; fi
 if nginx_site_can_replace new.example.org; then exit 4; fi
 test ! -e "$HOME/service-changed"
 """)
-        self.assertEqual(foreign.read_text(), "custom site\n")
+        self.assertEqual(foreign.read_text(), "custom site\n# xray_script\n")
 
     def test_reinstall_only_disables_old_managed_sites_and_restores_certificates(self):
         previous = self.work / "previous.json"

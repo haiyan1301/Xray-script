@@ -177,6 +177,8 @@ cert_restore_pair "$cert_dir" "$backup_dir" 1 1
         body = definitions("service/nginx.sh", "_error_detect", "source_install") + r'''
 NGINX_PATH="${TEST_WORK}/nginx"
 source_compile() { return 0; }
+NGINX_SOURCE_VERSION=nginx-1.31.11
+nginx_candidate_version() { echo 1.31.11; }
 t() { printf '%s\n' "$1"; }
 print_info() { :; }
 print_error() { printf '%s\n' "$*" >&2; exit 1; }

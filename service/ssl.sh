@@ -57,12 +57,13 @@ source "${PROJECT_ROOT}/lib/cert.sh"
 # 事务调度骨架（trap 注册 / 信号码 / 提交与回滚标记）与 core/main.sh、
 # service/nginx.sh 共用，见 lib/transaction.sh。
 source "${PROJECT_ROOT}/lib/transaction.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 
 # 定义 Nginx 配置、ACME 验证、 SSL 证书的路径
 readonly NGINX_CONFIG_PATH="${NGINX_CONFIG_PATH_OVERRIDE:-/usr/local/nginx/conf}" # Nginx 配置目录
 readonly ACME_WEBROOT_PATH="${ACME_WEBROOT_PATH_OVERRIDE:-/var/www/_zerossl}"      # ACME HTTP 验证 webroot 目录
 readonly SSL_CERT_PATH="${SSL_CERT_PATH_OVERRIDE:-${NGINX_CONFIG_PATH}/certs}"     # SSL 证书存储目录
-readonly SSL_NGINX_COMMAND="${SSL_NGINX_COMMAND_OVERRIDE:-nginx}"
+readonly SSL_NGINX_COMMAND="${SSL_NGINX_COMMAND_OVERRIDE:-/usr/sbin/nginx}"
 readonly SSL_SYSTEMCTL_COMMAND="${SSL_SYSTEMCTL_COMMAND_OVERRIDE:-systemctl}"
 readonly SSL_ISSUE_LOCK_PATH="${SSL_ISSUE_LOCK_PATH_OVERRIDE:-${NGINX_CONFIG_PATH}/.ssl-issue.lock}"
 readonly DOMAIN_REGEX='^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$'
@@ -217,7 +218,13 @@ function report_issue_retry() {
     print_warn "$(t ".cert.retry_debug")"
 }
 
+function ssl_require_managed_nginx() {
+    [[ "${NGINX_CONFIG_PATH}" == /usr/local/nginx/conf && "${SSL_NGINX_COMMAND}" -ef /usr/sbin/nginx ]] &&
+        require_managed_nginx
+}
+
 function issue_certificate() (
+    ssl_require_managed_nginx || return 1
     # 检查是否提供了域名
     if [[ ${#DOMAIN} -eq 0 ]]; then
         print_error "$(t ".${CUR_FILE}.issue.no_domain")"
@@ -260,21 +267,16 @@ function issue_certificate() (
         return 1
     fi
 
-    printf -v reload_command \
-        'if %q is-active --quiet nginx; then %q -t && %q reload nginx; fi' \
-        "${SSL_SYSTEMCTL_COMMAND}" \
-        "${SSL_NGINX_COMMAND}" \
-        "${SSL_SYSTEMCTL_COMMAND}"
+    # This hook may execute months later. Recheck ownership every time.
+    printf -v reload_command 'bash %q --reload-managed-nginx' "${CUR_DIR}/ssl.sh"
 
-    # These helpers and traps live only in this function's subshell, so an
-    # embedding caller's EXIT/signal handlers are never replaced.
     function restore_issue_nginx_runtime() {
         [[ "${runtime_dirty}" -eq 1 ]] || return 0
         [[ "${nginx_state_captured}" -eq 1 ]] || return 1
 
         if [[ "${nginx_was_active}" -eq 1 ]]; then
             [[ "${config_restored}" -eq 1 ]] || return 1
-            "${SSL_NGINX_COMMAND}" -t || return 1
+            "${SSL_NGINX_COMMAND}" -t -c "${nginx_conf}" || return 1
             if "${SSL_SYSTEMCTL_COMMAND}" is-active --quiet nginx; then
                 "${SSL_SYSTEMCTL_COMMAND}" reload nginx
             else
@@ -470,14 +472,14 @@ EOF
     # 检查 Nginx 是否正在运行
     if [[ "${nginx_was_active}" -eq 1 ]]; then
         # 如果运行，则测试配置并重载
-        if ! "${SSL_NGINX_COMMAND}" -t ||
+        if ! "${SSL_NGINX_COMMAND}" -t -c "${nginx_conf}" ||
             ! "${SSL_SYSTEMCTL_COMMAND}" reload nginx; then
             operation_failed=1
             error_message="$(t ".${CUR_FILE}.issue.fail_reload_nginx")"
         fi
     else
         # 如果未运行，则测试配置并启动
-        if ! "${SSL_NGINX_COMMAND}" -t ||
+        if ! "${SSL_NGINX_COMMAND}" -t -c "${nginx_conf}" ||
             ! "${SSL_SYSTEMCTL_COMMAND}" start nginx; then
             operation_failed=1
             error_message="$(t ".${CUR_FILE}.issue.fail_start_nginx")"
@@ -846,6 +848,16 @@ EOF
 function main() {
     # 加载国际化数据
     load_i18n
+
+    if [[ "${1:-}" == --reload-managed-nginx ]]; then
+        ssl_require_managed_nginx || return 1
+        if "${SSL_SYSTEMCTL_COMMAND}" is-active --quiet nginx; then
+            "${SSL_NGINX_COMMAND}" -t -c "${NGINX_CONFIG_PATH}/nginx.conf" &&
+                "${SSL_SYSTEMCTL_COMMAND}" reload nginx
+            return $?
+        fi
+        return 0
+    fi
 
     # 解析命令行参数
     while [[ $# -gt 0 ]]; do

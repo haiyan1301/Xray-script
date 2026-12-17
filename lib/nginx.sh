@@ -20,13 +20,19 @@ function nginx_candidate_version() {
 }
 
 function nginx_unit_is_managed() {
-    local unit="$1" line
+    local unit="$1" command suffix
     [[ -f "${unit}" && ! -L "${unit}" ]] || return 1
-    # Recognize the unit shipped before the explicit marker and -c option.
+    # Recognize only the script's legacy or explicit-config command pair.
     grep -Fq 'xray-nginx' "${unit}" && grep -Fq '/dev/shm/nginx' "${unit}" || return 1
-    for line in ExecStart ExecReload; do
-        grep -Eq "^${line}=/usr/sbin/nginx( -c /usr/local/nginx/conf/nginx.conf)? -g 'daemon on; master_process on;'( -s reload)?$" "${unit}" || return 1
+    [[ "$(grep -Ec '^[[:space:]]*(ExecStart|ExecReload)[[:space:]]*=' "${unit}")" == 2 ]] || return 1
+    for suffix in '' ' -c /usr/local/nginx/conf/nginx.conf'; do
+        command="/usr/sbin/nginx${suffix} -g 'daemon on; master_process on;'"
+        if grep -Fxq "ExecStart=${command}" "${unit}" &&
+            grep -Fxq "ExecReload=${command} -s reload" "${unit}"; then
+            return 0
+        fi
     done
+    return 1
 }
 
 function nginx_layout_matches() {
@@ -66,6 +72,10 @@ function require_managed_nginx() {
     return 1
 }
 
+function nginx_site_has_marker() {
+    [[ "$(head -n 1 -- "$1" | tr -d '\r')" == '# xray_script' ]]
+}
+
 # An enabled site can be a regular file (old releases) or a link to the
 # corresponding file in sites-available. Never unlink a foreign target.
 function nginx_site_is_managed() {
@@ -77,7 +87,7 @@ function nginx_site_is_managed() {
     if [[ -L "${enabled}" ]]; then
         [[ "$(readlink -f -- "${enabled}")" == "${available}" ]] || return 1
     fi
-    [[ -f "${enabled}" ]] && grep -Fxq '# xray_script' "${enabled}"
+    [[ -f "${enabled}" ]] && nginx_site_has_marker "${enabled}"
 }
 
 function nginx_site_can_replace() {
@@ -89,7 +99,7 @@ function nginx_site_can_replace() {
         ! -L "${NGINX_CONFIG_DIR}/certs" && ! -L "${NGINX_CONFIG_DIR}/certs/${domain}" &&
         ! -L "${available}" ]] || return 1
     if [[ -e "${available}" ]]; then
-        [[ -f "${available}" ]] && grep -Fxq '# xray_script' "${available}" || return 1
+        [[ -f "${available}" ]] && nginx_site_has_marker "${available}" || return 1
     fi
     if [[ -e "${enabled}" || -L "${enabled}" ]]; then
         nginx_site_is_managed "${domain}" || return 1

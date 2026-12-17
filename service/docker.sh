@@ -483,6 +483,10 @@ function enable_warp() {
     timeout="${WARP_READY_TIMEOUT:-240}"
     if ! container_ip="$(wait_for_warp "${WARP_NAME}" "${timeout}")"; then
         log_error "$(t '.docker.warp.enable.fail' | sed "s/\${timeout}/${timeout}/g")"
+        if [[ "${container_state}" == missing ]]; then
+            log_tip "$(t '.docker.warp.enable.registration_pending')"
+            printf 'bash %q --disable-warp\n' "${PROJECT_ROOT}/service/docker.sh" >&2
+        fi
         log_tip "$(t '.docker.warp.enable.logs_hint')"
         return 1
     fi

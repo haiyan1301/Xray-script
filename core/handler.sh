@@ -98,6 +98,14 @@ function validate_cdn_split_mode() {
     fi
 }
 
+function validate_sni_domains() {
+    local origin="$1" cdn="$2"
+    if [[ -n "${origin}" && "${origin,,}" == "${cdn,,}" ]]; then
+        log_error "$(t ".${CUR_FILE}.cdn_split.sni_duplicate")" >&2
+        return 1
+    fi
+}
+
 function validate_cdn_split_domains() {
     local uplink downlink
     uplink="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
@@ -1035,6 +1043,14 @@ function field_hook_xhttp_mode() {
 function field_hook_domain() {
     # Reality/SNI 域名仍需解析到当前服务器
     exec_check_dns "${FIELD_VALUE}" || return 1
+    local tag="${CONFIG_DATA[tag]:-}" cdn="${CONFIG_DATA[cdn]:-}"
+    if [[ -z "${tag}" ]]; then
+        tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+        cdn="$(jq -r '.nginx.cdn // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
+    if [[ "${tag,,}" == sni ]]; then
+        validate_sni_domains "${FIELD_VALUE}" "${cdn}" || return 1
+    fi
     CONFIG_DATA['target']="${FIELD_VALUE}"
 }
 
@@ -1046,7 +1062,13 @@ function field_hook_cdn() {
     if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
         # CDN 域名应解析到 CDN 节点，仅校验格式以避免暴露源站 IP
         exec_check '--domain-format' "${FIELD_VALUE}" || return 1
-        if [[ -z "${CONFIG_DATA['tag']+set}" ]]; then
+        if [[ "${config_tag,,}" == sni ]]; then
+            local origin="${CONFIG_DATA[domain]:-}"
+            if [[ -z "${CONFIG_DATA[tag]:-}" ]]; then
+                origin="$(jq -r '.nginx.domain // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+            fi
+            validate_sni_domains "${origin}" "${FIELD_VALUE}" || return 1
+        elif [[ -z "${CONFIG_DATA['tag']+set}" ]]; then
             configured_down="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
             if [[ -n "${configured_down}" && "${FIELD_VALUE,,}" == "${configured_down,,}" ]]; then
                 log_tip "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
@@ -1894,6 +1916,8 @@ function handler_script_config() {
     local requested_tag="${1:-${CONFIG_DATA[tag]:-}}"
     if [[ "${requested_tag,,}" == cdn ]]; then
         validate_cdn_split_mode "${CONFIG_DATA[cdn-down]:-}" "${CONFIG_DATA[xhttp-mode]:-auto}" || return 1
+    elif [[ "${requested_tag,,}" == sni ]]; then
+        validate_sni_domains "${CONFIG_DATA[domain]:-${CONFIG_DATA[target]:-}}" "${CONFIG_DATA[cdn]:-}" || return 1
     fi
     # 打印绿色的配置更新提示
     log_config "$(t ".${CUR_FILE}.script.config_update")" >&2
@@ -2058,14 +2082,22 @@ function handler_script_config() {
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg uuid "${FALLBACK_UUID}" '.xray.fallback = $uuid')"
         # 为 SNI 更新 CA 邮箱、域名和 CDN
         [[ -n "${CA_EMAIL}" ]] && SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg domain "${NGINX_DOMAIN}" '.nginx.domain = $domain')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cdn "${CDN_DOMAIN}" '.nginx.cdn = $cdn')"
+        # A previous split CDN's downlink can become either SNI hostname.
+        # The installation journal already saved the previous roles.
+        SCRIPT_CONFIG="$(jq --arg domain "${NGINX_DOMAIN}" --arg cdn "${CDN_DOMAIN}" '
+            .nginx.domain = $domain | .nginx.cdn = $cdn | .nginx.cdnDown = "" |
+            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
+            .xray.cdnDownCertHostname = "" | .xray.cdnDownCertSource = "" |
+            .xray.cdnDownCertFullchain = "" | .xray.cdnDownCertPrivkey = ""
+        ' <<<"${SCRIPT_CONFIG}")" || return 1
         ;;
     cdn)
         [[ -n "${CA_EMAIL}" ]] && SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
             --arg cdn "${CDN_DOMAIN}" \
             --arg cdnDown "${CDN_DOWN_DOMAIN}" '
+            .nginx.domain = "" |
+            .nginx.certificates.domain = {hostname:"",source:"",fullchain:"",privkey:""} |
             .nginx.cdn = $cdn |
             .nginx.cdnDown = $cdnDown |
             .nginx.certificates //= {} |
@@ -4389,7 +4421,7 @@ function handler_cleanup_stale_cdn_down() {
     fi
     local old_site="${NGINX_CONFIG_DIR}/sites-available/${stale_domain}.conf"
     if [[ -e "${old_site}" || -L "${old_site}" ]]; then
-        [[ -f "${old_site}" && ! -L "${old_site}" ]] && grep -Fxq '# xray_script' "${old_site}" || return 1
+        [[ -f "${old_site}" && ! -L "${old_site}" ]] && nginx_site_has_marker "${old_site}" || return 1
         rm -f -- "${old_site}" || return 1
     fi
     if acme_manages_certificate "${stale_domain}"; then
@@ -5582,7 +5614,7 @@ function handler_warp() {
                 return 1
             fi
         else
-            # 没有 Docker 时容器状态无从判定；配置层已关闭，只告警不失败。
+            # 配置已关闭，但无法确认容器和重启策略，向调用方返回失败。
             log_warn "$(t ".${CUR_FILE}.warp.disable_no_docker")" >&2
             return 1
         fi
@@ -5897,13 +5929,19 @@ function handler_nginx_install() {
         done
 
         if [[ "${install_mode_reply}" == "1" ]]; then
-            # 使用预编译二进制
-            bash "${NGINX_PATH}" --install --prebuilt || return 1
+            local status=0
+            bash "${NGINX_PATH}" --install --prebuilt || status=$?
+            if [[ "${status}" == 78 ]]; then
+                log_config "$(t '.nginx.prebuilt.compile_prompt')" >&2
+                install_mode_reply="$(read_line_or_abort)" || return 1
+                [[ "${install_mode_reply,,}" == y ]] || return 1
+                bash "${NGINX_PATH}" --install --brotli || return 1
+            elif [[ "${status}" != 0 ]]; then
+                return 1
+            fi
         else
-            # 自行编译（带 Brotli 支持）
             bash "${NGINX_PATH}" --install --brotli || return 1
         fi
-        # 配置 Nginx
     else
         bash "${NGINX_PATH}" --service-config || return 1
     fi
@@ -5928,7 +5966,7 @@ function handler_nginx_install() {
 # =============================================================================
 function handler_nginx_update() {
     # 调用 nginx.sh 更新 Nginx；其 update 分支会同时刷新 systemd 服务配置。
-    bash "${NGINX_PATH}" --update --brotli
+    bash "${NGINX_PATH}" --update
 }
 
 # =============================================================================
@@ -5978,7 +6016,7 @@ function handler_nginx_cron() {
             # 添加新的 Nginx 更新 Cron 任务 (每天 3:00 执行)
             {
                 [[ -n "${current_crontab}" ]] && printf '%s\n' "${current_crontab}"
-                printf '%s\n' "0 3 * * * ${NGINX_PATH} --update --brotli >/dev/null 2>&1"
+                printf '%s\n' "0 3 * * * ${NGINX_PATH} --update >/dev/null 2>&1"
             } | awk 'NF && !seen[$0]++' | crontab - || return 1
             # 打印开启 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.nginx.open_cron")" >&2
@@ -7212,6 +7250,11 @@ function apply_domain_transaction() (
         systemctl -q is-enabled nginx && nginx_enabled=1
     fi
     txn_mark_mutation
+    # ACME may temporarily load a challenge configuration before the new
+    # Xray runtime is validated. Restore the previous live site on that path.
+    if [[ "${apply_runtime}" == apply && "${cert_source_reply}" == 1 ]]; then
+        nginx_attempted=y
+    fi
     stage_domain_files || return 1
     if [[ "${apply_runtime}" == apply ]]; then
         # Validate and commit the Xray pair before exposing the new Nginx site.
@@ -7278,7 +7321,13 @@ function handler_change_domain() {
         CONFIG_DATA["${input_domain_key}"]="${old_domain}"
     fi
     local new_domain="${CONFIG_DATA["${input_domain_key}"]:-}"
-    if [[ "${target_domain}" == 'cdnDown' ]]; then
+    if [[ "${CONFIG_TAG,,}" == sni ]]; then
+        case "${target_domain}" in
+        domain) validate_sni_domains "${new_domain}" "$(jq -r '.nginx.cdn // ""' <<<"${SCRIPT_CONFIG}")" || return 1 ;;
+        cdn) validate_sni_domains "$(jq -r '.nginx.domain // ""' <<<"${SCRIPT_CONFIG}")" "${new_domain}" || return 1 ;;
+        *) return 1 ;;
+        esac
+    elif [[ "${target_domain}" == 'cdnDown' ]]; then
         local uplink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
         if [[ -n "${new_domain}" && "${new_domain,,}" == "${uplink_domain,,}" ]]; then
             log_error "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
@@ -7301,7 +7350,7 @@ function handler_change_domain() {
         runtime_guard_preflight || return 1
         if jq -e '(.xray.warp | tonumber?) == 1' <<<"${SCRIPT_CONFIG}" >/dev/null &&
             ! obtain_warp_endpoint >/dev/null; then
-            log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
+            log_error "$(t ".${CUR_FILE}.warp.unavailable")" >&2
             return 1
         fi
     fi
@@ -7480,6 +7529,7 @@ function handler_restore_configured_web_backend() {
 # =============================================================================
 function handler_web() {
     reject_nginx_action_in_cdn_direct_mode || return 1
+    require_managed_nginx || return 1
 
     local web="${1:-normal}"
     local restart_xray="${2:-y}"
