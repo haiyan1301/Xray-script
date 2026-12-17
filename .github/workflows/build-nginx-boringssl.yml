@@ -24,13 +24,30 @@ jobs:
     name: Build and publish Nginx/BoringSSL amd64 binary
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Build against glibc 2.36 on both architectures. Running on the
+    # Ubuntu 24.04 host directly produces packages Debian 12 cannot load.
+    container: debian:12-slim
+    defaults:
+      run:
+        shell: bash
 
     env:
       NGINX_PREFIX: /usr/local/nginx
       NGINX_LOG_PATH: /var/log/nginx
-      BUILD_ROOT: ${{ github.workspace }}/nginx-boringssl-build
+      BUILD_ROOT: /tmp/nginx-boringssl-build
+      DEBIAN_FRONTEND: noninteractive
 
     steps:
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl wget gh binutils gcc g++ make git openssl tzdata socat cmake \
+            dnsutils perl-base perl ninja-build pkg-config \
+            libpcre2-dev zlib1g-dev libxml2-dev libxslt1-dev libgd-dev libgeoip-dev \
+            libgoogle-perftools-dev libperl-dev libbrotli-dev
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -39,16 +56,6 @@ jobs:
         with:
           go-version: '1.25.x'
           cache: false
-
-      - name: Install build dependencies
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y \
-            ca-certificates curl wget gcc g++ make git openssl tzdata socat cmake \
-            dnsutils perl-base perl ninja-build pkg-config \
-            libpcre2-dev zlib1g-dev libxml2-dev libxslt1-dev libgd-dev libgeoip-dev \
-            libgoogle-perftools-dev libperl-dev libbrotli-dev
 
       - name: Resolve latest Nginx version
         id: nginx
@@ -188,6 +195,9 @@ jobs:
           make -j"$(nproc)"
           readelf -h objs/nginx | grep -F 'X86-64'
           objs/nginx -V
+          # Fail before packaging if the runner's newer ABI leaked in.
+          glibc_max="$(readelf --version-info objs/nginx | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)"
+          dpkg --compare-versions "${glibc_max#GLIBC_}" le 2.36
 
       - name: Package binary and metadata
         id: package
@@ -195,12 +205,14 @@ jobs:
           set -euxo pipefail
           # Ensure nginx user exists so the binary can validate its config
           if ! id -u nginx &>/dev/null; then
-            sudo useradd --system --no-create-home --shell /usr/sbin/nologin nginx || true
+            useradd --system --no-create-home --shell /usr/sbin/nologin nginx || true
           fi
           test "$(uname -m)" = "x86_64"
           release_time="$(date -u +%Y%m%d-%H%M%S)"
           release_name="${release_time}-nginx-${{ steps.nginx.outputs.nginx_semver }}-boringssl-${{ steps.boringssl.outputs.boringssl_version }}-amd64"
           package_dir="${BUILD_ROOT}/${release_name}"
+          mkdir -p "${package_dir}/conf"
+          cp "${BUILD_ROOT}/${{ steps.nginx.outputs.nginx_version }}/conf/mime.types" "${package_dir}/conf/"
           mkdir -p "${package_dir}/sbin" "${package_dir}/modules" "${package_dir}/logs"
           cp "${BUILD_ROOT}/${{ steps.nginx.outputs.nginx_version }}/objs/nginx" "${package_dir}/sbin/nginx"
           find "${BUILD_ROOT}/${{ steps.nginx.outputs.nginx_version }}/objs" -maxdepth 1 -name '*.so' -exec cp {} "${package_dir}/modules/" \; 2>/dev/null || true
@@ -217,6 +229,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euxo pipefail
           release_notes="$(printf 'Automated Nginx amd64 binary build with BoringSSL.\n\nArchitecture: amd64\nNginx: %s\nBoringSSL: %s' \
