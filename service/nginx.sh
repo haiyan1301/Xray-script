@@ -67,6 +67,7 @@ source "${PROJECT_ROOT}/lib/system.sh"
 # 事务调度骨架（trap 注册 / 信号码 / 提交与回滚标记）与 core/main.sh、
 # service/ssl.sh 共用，见 lib/transaction.sh。
 source "${PROJECT_ROOT}/lib/transaction.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 
 # 创建一个唯一的临时目录用于编译工作，并在脚本退出时清理
 # 如果创建失败则退出脚本
@@ -83,6 +84,8 @@ declare IS_PREBUILT=""      # 存储用户是否选择使用预编译版本 ('Y'
 declare LANG_PARAM=''       # (未在脚本中实际使用，可能是预留)
 # 声明用于存储编译器优化标志的全局数组
 declare -a cflags=() # 存储 GCC 编译优化选项
+declare NGINX_CHANGED=0
+declare NGINX_SOURCE_VERSION='' NGINX_BORINGSSL_REV='' NGINX_BROTLI_REV='' NGINX_INPUTS=''
 
 # =============================================================================
 # 函数名称: egress
@@ -231,6 +234,7 @@ function install_nginx_runtime_dependencies() {
     debian | ubuntu)
         # Ubuntu 24.04/Noble renamed the runtime package to *4t64; older
         # Debian/Ubuntu releases use *4 or the historical *2 name.
+        _install libbrotli1 libpcre2-8-0 zlib1g
         for package_name in libgoogle-perftools4t64 libgoogle-perftools4 libgoogle-perftools2; do
             if apt-cache show "${package_name}" >/dev/null 2>&1; then
                 _install "${package_name}"
@@ -240,7 +244,7 @@ function install_nginx_runtime_dependencies() {
         print_error "$(t '.nginx.prebuilt.runtime_dependency_fail')"
         ;;
     centos)
-        _install gperftools-libs
+        _install gperftools-libs brotli pcre2 zlib
         ;;
     esac
 }
@@ -283,6 +287,7 @@ function check_os() {
         print_error "$(nginx_os_message 'unsupported_os')"
         ;;
     esac
+    return 0
 }
 
 # =============================================================================
@@ -387,6 +392,78 @@ function install_nginx_modules_atomically() {
     done < <(find "${source_dir}" -maxdepth 1 -type f -name '*.so' -print0)
 }
 
+# Only successful updates carry a marker. Failed rollbacks and legacy
+# recovery copies are never pruned.
+function prune_nginx_update_backups() {
+    local root="${NGINX_PATH}/backups" path count=0
+    [[ -d "${root}" && ! -L "${root}" ]] || return 1
+    while IFS= read -r -d '' path; do
+        [[ -f "${path}/.update-complete" && ! -L "${path}/.update-complete" ]] || continue
+        count=$((count + 1))
+        if ((count > 2)); then
+            rm -rf -- "${path}" || return 1
+        fi
+    done < <(find "${root}" -mindepth 1 -maxdepth 1 -type d -name 'update-*' -printf '%T@ %p\0' |
+        sort -zrn | cut -z -d ' ' -f 2-)
+}
+
+function nginx_build_files_match() {
+    local binary="$1" modules="$2" module
+    cmp -s -- "${binary}" "${NGINX_PATH}/sbin/nginx" || return 1
+    for module in "${modules}"/*.so; do
+        [[ -f "${module}" ]] || continue
+        cmp -s -- "${module}" "${NGINX_PATH}/modules/${module##*/}" || return 1
+    done
+    for module in "${NGINX_PATH}"/modules/*.so; do
+        [[ ! -f "${module}" || -f "${modules}/${module##*/}" ]] || return 1
+    done
+}
+
+function nginx_build_method() {
+    local record="${NGINX_PATH}/.xray-script-build.json" method='' output
+    if [[ -f "${record}" && ! -L "${record}" ]]; then
+        method="$(jq -er '.method | select(. == "prebuilt" or . == "source")' "${record}")" || return 1
+        printf '%s\n' "${method}"
+        return 0
+    fi
+    # Legacy CI archives include the runner's staging path in nginx -V.
+    output="$("${NGINX_PATH}/sbin/nginx" -V 2>&1)" || return 1
+    if [[ "${output}" == *'/nginx-boringssl'*'-build/boringssl'* ]]; then
+        printf 'prebuilt\n'
+    else
+        printf 'source\n'
+    fi
+}
+
+function nginx_build_is_current() {
+    local method="$1" inputs="$2" record="${NGINX_PATH}/.xray-script-build.json" hash
+    [[ -f "${record}" && ! -L "${record}" && -x "${NGINX_PATH}/sbin/nginx" ]] || return 1
+    hash="$(sha256sum -- "${NGINX_PATH}/sbin/nginx")" || return 1
+    jq -e --arg method "${method}" --arg inputs "${inputs}" --arg binary "${hash%% *}" \
+        '.method == $method and .inputs == $inputs and .binary == $binary' "${record}" >/dev/null
+}
+
+function record_nginx_build() {
+    local method="$1" inputs="$2" version="$3" hash temp
+    hash="$(sha256sum -- "${NGINX_PATH}/sbin/nginx")" || return 1
+    temp="$(mktemp "${NGINX_PATH}/.build.XXXXXX")" || return 1
+    if ! jq -n --arg method "${method}" --arg inputs "${inputs}" --arg binary "${hash%% *}" --arg version "${version}" \
+        '{method:$method,inputs:$inputs,binary:$binary,version:$version}' >"${temp}" ||
+        ! mv -fT -- "${temp}" "${NGINX_PATH}/.xray-script-build.json"; then
+        rm -f -- "${temp}"
+        return 1
+    fi
+}
+
+function install_changed_nginx_build() {
+    if nginx_build_files_match "$1" "$2"; then
+        print_info "$(t '.nginx.update.unchanged')"
+        return 0
+    fi
+    install_nginx_update_transaction "$1" "$2" || return 1
+    NGINX_CHANGED=1
+}
+
 function install_nginx_update_transaction() (
     local new_binary="$1"
     local new_modules_dir="$2"
@@ -480,7 +557,7 @@ function install_nginx_update_transaction() (
         nginx_was_active=1
     fi
 
-    mkdir -p -- "${backup_root}" || return 1
+    [[ ! -L "${backup_root}" ]] && mkdir -p -- "${backup_root}" || return 1
     backup_dir="$(mktemp -d "${backup_root}/update-$(date +%Y%m%d_%H%M%S)-XXXXXX")" || return 1
     staged_modules="$(mktemp -d "${NGINX_PATH}/modules.new.XXXXXX")" || return 1
     if [[ -d "${new_modules_dir}" ]]; then
@@ -528,10 +605,12 @@ function install_nginx_update_transaction() (
     txn_commit
     cleanup_backup=0
     print_info "Nginx update backup: ${backup_dir}"
+    if ! touch "${backup_dir}/.update-complete" || ! prune_nginx_update_backups; then
+        print_warn "$(t '.nginx.update.prune_failed')"
+    fi
 )
 
 function prebuilt_install() {
-    install_nginx_runtime_dependencies
     print_info "$(t '.nginx.prebuilt.downloading')"
     # 获取当前仓库的 GitHub Releases，并按当前 CPU 架构选择最新的可用产物。
     local repo_owner="haiyan1301"
@@ -556,49 +635,77 @@ function prebuilt_install() {
     release_info="$(curl -fsSL "${api_url}" 2>/dev/null)" || print_error "$(t '.nginx.prebuilt.fetch_fail')"
 
     # 新产物带架构后缀；AMD64 同时兼容已有的无架构后缀历史产物。
-    local download_url
-    download_url="$(echo "${release_info}" | jq -r --arg arch "${release_arch}" '
-        [
-            .[]
-            | select(.draft == false and .prerelease == false)
-            | .assets[]
-            | select(
-                .name
-                | if $arch == "arm64" then
-                    endswith("-arm64.tar.gz")
-                  else
-                    endswith("-amd64.tar.gz")
-                    or test("^[0-9]{8}-[0-9]{6}-nginx-[0-9]+\\.[0-9]+\\.[0-9]+-boringssl-[0-9]{8}-[0-9a-f]{12}\\.tar\\.gz$")
-                  end
-            )
-            | .browser_download_url
-        ][0] // empty
-    ')"
-    if [[ -z "${download_url}" ]]; then
+    local asset download_url archive_name release_dir digest expected_version candidate_version inputs file_hash
+    asset="$(jq -cer --arg arch "${release_arch}" '
+        [.[] | select(.draft == false and .prerelease == false) | .assets[] |
+          select(.name | test("^[0-9]{8}-[0-9]{6}-nginx-[0-9]+[.][0-9]+[.][0-9]+-boringssl-[0-9]{8}-[0-9a-f]{12}" +
+              (if $arch == "amd64" then "(-amd64)?" else "-arm64" end) + "[.]tar[.]gz$"))][0] // empty
+    ' <<<"${release_info}")" || print_error "$(t '.nginx.prebuilt.no_release')"
+    archive_name="$(jq -er '.name' <<<"${asset}")" || return 1
+    download_url="$(jq -er '.browser_download_url' <<<"${asset}")" || return 1
+    digest="$(jq -er '.digest | select(type == "string")' <<<"${asset}")" || digest=''
+    release_dir="${archive_name%.tar.gz}"
+    if [[ ! "${archive_name}" =~ ^[0-9]{8}-[0-9]{6}-nginx-([0-9]+\.[0-9]+\.[0-9]+)-boringssl-[0-9]{8}-[a-f0-9]{12}(-amd64|-arm64)?\.tar\.gz$ ]]; then
         print_error "$(t '.nginx.prebuilt.no_release')"
     fi
-
-    local archive_name
-    archive_name="$(basename "${download_url}")"
-    local release_dir="${archive_name%.tar.gz}"
+    expected_version="${BASH_REMATCH[1]}"
+    [[ "${download_url}" == "https://github.com/${repo_owner}/${repo_name}/releases/download/${release_dir}/${archive_name}" &&
+        "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]] || print_error "$(t '.nginx.prebuilt.digest_failed')"
+    inputs="${release_dir}:${digest}"
+    if nginx_build_is_current prebuilt "${inputs}"; then
+        print_info "$(t '.nginx.update.unchanged')"
+        return 0
+    fi
+    local current=''
+    if [[ -x "${NGINX_PATH}/sbin/nginx" ]] &&
+        current="$(nginx_candidate_version "${NGINX_PATH}/sbin/nginx")" &&
+        ! _version_ge "${expected_version}" "${current}"; then
+        print_info "$(t '.nginx.update.unchanged')"
+        return 0
+    fi
 
     cd "${TMPFILE_DIR}" || print_error "Failed to enter directory: ${TMPFILE_DIR}"
     print_info "$(t '.nginx.prebuilt.downloading') ${archive_name}"
     _error_detect curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "${archive_name}" "${download_url}"
+    file_hash="$(sha256sum -- "${archive_name}")" || return 1
+    [[ "${file_hash%% *}" == "${digest#sha256:}" ]] || print_error "$(t '.nginx.prebuilt.digest_failed')"
     _error_detect tar -zxf "${archive_name}" --no-same-owner --no-same-permissions
 
-    # 确保 nginx 用户和组存在
+    # Check the dynamic loader and compiled modules before mutating the live
+    # prefix or command link. Exit 78 offers an explicit source build in the UI.
+    install_nginx_runtime_dependencies || return 1
+    if [[ ! -f "${release_dir}/sbin/nginx" || -L "${release_dir}/sbin/nginx" ]] ||
+        ! candidate_version="$(nginx_candidate_version "${release_dir}/sbin/nginx")" ||
+        [[ "${candidate_version}" != "${expected_version}" ]]; then
+        log_error "$(t '.nginx.prebuilt.incompatible')" >&2
+        return 78
+    fi
+    # New releases ship their matching MIME map. Fully stage the legacy
+    # fallback before changing any file in the installation prefix.
+    local mime="${release_dir}/conf/mime.types"
+    if [[ ! -f "${NGINX_PATH}/conf/mime.types" ]]; then
+        if [[ ! -f "${mime}" || -L "${mime}" ]]; then
+            mime="${TMPFILE_DIR}/mime.types"
+            curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 -o "${mime}" \
+                "https://raw.githubusercontent.com/nginx/nginx/release-${expected_version}/conf/mime.types" ||
+                print_error "$(t '.nginx.prebuilt.fetch_fail')"
+        fi
+        grep -Eq '^[[:space:]]*types[[:space:]]*\{' "${mime}" || print_error "$(t '.nginx.prebuilt.fetch_fail')"
+    fi
     if ! id -u nginx &>/dev/null; then
-        useradd --system --no-create-home --shell /usr/sbin/nologin nginx
+        useradd --system --no-create-home --shell /usr/sbin/nologin nginx || return 1
     fi
 
     # 安装二进制文件到标准路径
     print_info "$(t '.nginx.install.start_install')"
-    mkdir -p "${NGINX_PATH}/sbin" "${NGINX_PATH}/modules" "${NGINX_PATH}/conf" "${NGINX_PATH}/logs" "${NGINX_PATH}/html"
+    mkdir -p "${NGINX_PATH}/sbin" "${NGINX_PATH}/modules" "${NGINX_PATH}/conf" "${NGINX_PATH}/logs" "${NGINX_PATH}/html" || return 1
+    if [[ ! -f "${NGINX_PATH}/conf/mime.types" ]]; then
+        install_nginx_file_atomically "${mime}" "${NGINX_PATH}/conf/mime.types" 644 || return 1
+    fi
     if [[ -x "${NGINX_PATH}/sbin/nginx" ]]; then
         [[ -f "${NGINX_PATH}/conf/nginx.conf" ]] ||
             print_error "Refusing to update Nginx without its current configuration"
-        install_nginx_update_transaction \
+        install_changed_nginx_build \
             "${release_dir}/sbin/nginx" "${release_dir}/modules" ||
             print_error "Failed to validate, install, or reload the prebuilt Nginx update"
     else
@@ -615,7 +722,7 @@ function prebuilt_install() {
     # 如果是全新安装且 conf 目录为空，拷贝默认配置
     if [[ ! -f "${NGINX_PATH}/conf/nginx.conf" ]]; then
         # 从 release 中复制日志目录内容或创建默认配置
-        cat > "${NGINX_PATH}/conf/nginx.conf" <<'CONFEOF'
+        cat >"${TMPFILE_DIR}/nginx.conf" <<'CONFEOF' || return 1
 worker_processes  auto;
 events {
     worker_connections  1024;
@@ -635,24 +742,23 @@ http {
     }
 }
 CONFEOF
+        install_nginx_file_atomically "${TMPFILE_DIR}/nginx.conf" "${NGINX_PATH}/conf/nginx.conf" 644 || return 1
     fi
-    # 创建 mime.types 如果不存在
-    if [[ ! -f "${NGINX_PATH}/conf/mime.types" ]]; then
-        curl -fsSL -o "${NGINX_PATH}/conf/mime.types" "https://raw.githubusercontent.com/nginx/nginx/master/conf/mime.types" 2>/dev/null || true
-    fi
-    mkdir -p "${NGINX_LOG_PATH}"
-    chown -R nginx:nginx "${NGINX_LOG_PATH}"
+    mkdir -p "${NGINX_LOG_PATH}" || return 1
+    chown -R nginx:nginx "${NGINX_LOG_PATH}" || return 1
     if [[ "${fresh_install}" -eq 1 ]]; then
         ln -sf "${NGINX_PATH}/sbin/nginx" /usr/sbin/nginx ||
             print_error "Failed to create the Nginx command link"
+        NGINX_CHANGED=1
     fi
+    record_nginx_build prebuilt "${inputs}" "${candidate_version}" || return 1
     print_info "$(t '.nginx.prebuilt.install_ok')"
 }
 
 function reload_nginx_after_binary_update() {
     local nginx_was_active="${1:-0}"
 
-    "${NGINX_PATH}/sbin/nginx" -t || return 1
+    "${NGINX_PATH}/sbin/nginx" -t -c "${NGINX_PATH}/conf/nginx.conf" || return 1
     if [[ "${nginx_was_active}" -eq 1 ]]; then
         systemctl restart nginx
     fi
@@ -664,15 +770,52 @@ function reload_nginx_after_binary_update() {
 # 参数: 无
 # 返回值: 无 (执行下载、配置和编译过程)
 # =============================================================================
+# Resolve once, then build these exact revisions. Never record a different
+# revision merely because an upstream branch moved during the build.
+function nginx_remote_revision() {
+    local response revision
+    response="$(GIT_TERMINAL_PROMPT=0 timeout 45 git ls-remote --exit-code "$1" HEAD)" || return 1
+    revision="${response%%[[:space:]]*}"
+    [[ "${revision}" =~ ^[a-f0-9]{40}$ ]] || return 1
+    printf '%s\n' "${revision}"
+}
+
+function resolve_nginx_source_inputs() {
+    local recipe compiler
+    NGINX_SOURCE_VERSION="$(fetch_latest_nginx_version)" || return 1
+    [[ "${NGINX_SOURCE_VERSION}" =~ ^nginx-[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    NGINX_BORINGSSL_REV="$(nginx_remote_revision https://github.com/google/boringssl)" || return 1
+    NGINX_BROTLI_REV=off
+    if [[ "${IS_ENABLE_BROTLI}" =~ ^[Yy]$ ]]; then
+        NGINX_BROTLI_REV="$(nginx_remote_revision https://github.com/google/ngx_brotli)" || return 1
+    fi
+    gen_cflags
+    compiler="$(gcc -dumpfullversion -dumpversion 2>/dev/null || true)"
+    recipe="$( { declare -f source_compile gen_cflags; printf '%s\n' "${cflags[*]}" "${compiler}" "$(uname -m)"; } | sha256sum)" || return 1
+    NGINX_INPUTS="${NGINX_SOURCE_VERSION}:${NGINX_BORINGSSL_REV}:${NGINX_BROTLI_REV}:${recipe%% *}"
+}
+
+function checkout_nginx_dependency() {
+    local name="$1" revision="$2"
+    [[ "${name}" == boringssl || "${name}" == ngx_brotli ]] || return 1
+    [[ "${revision}" =~ ^[a-f0-9]{40}$ ]] || return 1
+    _error_detect git init -q "${name}"
+    _error_detect git -C "${name}" remote add origin "https://github.com/google/${name}"
+    _error_detect git -C "${name}" fetch --depth=1 origin "${revision}"
+    _error_detect git -C "${name}" checkout --detach -q "${revision}"
+    if [[ "${name}" == ngx_brotli ]]; then
+        _error_detect git -C "${name}" submodule update --init --recursive
+    fi
+}
+
 function source_compile() {
     cd "${TMPFILE_DIR}" || print_error "Failed to enter directory: ${TMPFILE_DIR}" # 切换到临时目录
     print_info "$(t '.nginx.compile.fetch_versions')"
     # 从官方下载页获取最新的 Nginx 源码版本，BoringSSL 使用 main 分支源码。
-    local nginx_version="$(fetch_latest_nginx_version)"
-    [[ -z "${nginx_version}" ]] && print_error "Failed to fetch latest Nginx version"
-
-    # 生成编译器优化标志
-    gen_cflags
+    if [[ -z "${NGINX_INPUTS}" ]]; then
+        resolve_nginx_source_inputs || print_error "$(t '.nginx.update.revision_failed')"
+    fi
+    local nginx_version="${NGINX_SOURCE_VERSION}"
 
     print_info "$(t '.nginx.compile.download_nginx')"
     # 下载 Nginx 源码包
@@ -682,7 +825,7 @@ function source_compile() {
 
     print_info "$(t '.nginx.compile.download_boringssl')"
     # 只编译 Nginx 需要的 BoringSSL 静态库，避免构建上游的测试程序。
-    _error_detect git clone --depth=1 https://github.com/google/boringssl
+    checkout_nginx_dependency boringssl "${NGINX_BORINGSSL_REV}" || return 1
     mkdir -p boringssl/build || print_error "Failed to create directory: boringssl/build"
     cd boringssl/build || print_error "Failed to enter directory: boringssl/build"
     _error_detect cmake -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=0 ..
@@ -712,7 +855,7 @@ function source_compile() {
     # 如果启用了 Brotli，则下载并初始化 ngx_brotli 模块
     if [[ "${IS_ENABLE_BROTLI}" =~ ^[Yy]$ ]]; then
         print_info "$(t '.nginx.compile.fetch_brotli')"
-        _error_detect git clone --recursive https://github.com/google/ngx_brotli
+        checkout_nginx_dependency ngx_brotli "${NGINX_BROTLI_REV}" || return 1
         cd "${TMPFILE_DIR}" || print_error "Failed to enter directory: ${TMPFILE_DIR}" # 返回临时目录
     fi
 
@@ -808,7 +951,15 @@ function source_compile() {
 # 返回值: 无 (执行编译和安装过程)
 # =============================================================================
 function source_install() {
-    source_compile # 先执行编译
+    source_compile || return 1
+    local version
+    version="$(nginx_candidate_version objs/nginx)" || return 1
+    [[ "${version}" == "${NGINX_SOURCE_VERSION#nginx-}" ]] || return 1
+    if [[ -x "${NGINX_PATH}/sbin/nginx" ]]; then
+        install_changed_nginx_build objs/nginx objs || return 1
+        record_nginx_build source "${NGINX_INPUTS}" "${version}"
+        return $?
+    fi
     print_info "$(t '.nginx.install.start_install')"
     # 确保 nginx 用户和组存在
     if ! id -u nginx &>/dev/null; then
@@ -819,34 +970,31 @@ function source_install() {
     _error_detect mkdir -p /var/log/nginx
     _error_detect chown -R nginx:nginx /var/log/nginx
     _error_detect ln -sf "${NGINX_PATH}/sbin/nginx" /usr/sbin/nginx
+    NGINX_CHANGED=1
+    record_nginx_build source "${NGINX_INPUTS}" "${version}" || return 1
 }
 
 # =============================================================================
-# 函数名称: source_update
-# 功能描述: 检查并更新 Nginx (如果需要)。
-# 参数: 无
-# 返回值: 0-执行了更新 1-无需更新 (由 return 语句决定)
-# =============================================================================
+# Update on a version, dependency or build-option change. The legacy
+# --update --brotli cron entry still respects the saved installation method.
 function source_update() {
+    local current version
     print_info "$(t '.nginx.update.fetch_versions')"
-    # 获取最新的 Nginx 版本号
-    local latest_nginx_version="$(fetch_latest_nginx_version)"
-    [[ -z "${latest_nginx_version}" ]] && print_error "Failed to fetch latest Nginx version"
-
-    print_info "$(t '.nginx.update.read_current_versions')"
-    # 获取当前安装的 Nginx 版本
-    local current_version_nginx="$(nginx -V 2>&1 | grep "^nginx version:.*" | cut -d / -f 2)"
-
-    print_info "$(t '.nginx.update.check_update')"
-    # 比较 Nginx 版本；版本相同也会重编译，以刷新 BoringSSL main 分支。
-    if _version_ge "${latest_nginx_version#*-}" "${current_version_nginx}"; then
-        source_compile # 重新编译新版本
-        print_info "$(t '.nginx.update.start_update')"
-        install_nginx_update_transaction objs/nginx objs ||
-            print_error "Failed to validate, install, or reload the compiled Nginx update"
-        return 0 # 表示执行了更新
+    resolve_nginx_source_inputs || print_error "$(t '.nginx.update.revision_failed')"
+    current="$(nginx_candidate_version "${NGINX_PATH}/sbin/nginx")" || return 1
+    if ! _version_ge "${NGINX_SOURCE_VERSION#nginx-}" "${current}" ||
+        nginx_build_is_current source "${NGINX_INPUTS}"; then
+        print_info "$(t '.nginx.update.unchanged')"
+        return 0
     fi
-    return 1 # 表示无需更新
+    compile_dependencies || return 1
+    source_compile || return 1
+    version="$(nginx_candidate_version objs/nginx)" || return 1
+    [[ "${version}" == "${NGINX_SOURCE_VERSION#nginx-}" ]] || return 1
+    print_info "$(t '.nginx.update.start_update')"
+    install_changed_nginx_build objs/nginx objs ||
+        print_error "Failed to validate, install, or reload the compiled Nginx update"
+    record_nginx_build source "${NGINX_INPUTS}" "${version}" || return 1
 }
 
 # =============================================================================
@@ -857,12 +1005,12 @@ function source_update() {
 # =============================================================================
 function purge_nginx() {
     print_info "$(t '.nginx.purge.start_purge')"
-    systemctl stop nginx                     # 停止 Nginx 服务
-    rm -rf "${NGINX_PATH}"                   # 删除安装目录
-    rm -rf /usr/sbin/nginx                   # 删除软链接
-    rm -rf /etc/systemd/system/nginx.service # 删除 systemd 服务文件
-    rm -rf "${NGINX_LOG_PATH}"               # 删除日志目录
-    systemctl daemon-reload                  # 重新加载 systemd 配置
+    systemctl stop nginx || return 1
+    systemctl disable nginx || return 1
+    rm -rf -- "${NGINX_PATH}" || return 1
+    rm -f -- /usr/sbin/nginx /etc/systemd/system/nginx.service /etc/tmpfiles.d/xray-nginx-shm.conf || return 1
+    # /var/log/nginx 可能还包含其他实例的日志，保留它。
+    systemctl daemon-reload || return 1
     print_info "$(t '.nginx.purge.purged')"
 }
 
@@ -891,7 +1039,7 @@ function migrate_nginx_runtime_config() {
 # =============================================================================
 function systemctl_config_nginx() {
     print_info "$(t '.nginx.service.configure')"
-    migrate_nginx_runtime_config
+    migrate_nginx_runtime_config || return 1
 
     local migrate_existing_unit=0
     local xray_group_changed=0
@@ -908,30 +1056,32 @@ function systemctl_config_nginx() {
     # setgid 目录保证双方都能创建或访问 Socket，且重启 Nginx 时不会误删
     # Xray 正在使用的 Socket/lock 文件。
     if ! getent group xray-nginx >/dev/null 2>&1; then
-        groupadd -r xray-nginx
+        groupadd -r xray-nginx || return 1
     fi
     if ! id -u nginx >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /usr/sbin/nologin nginx
+        useradd --system --no-create-home --shell /usr/sbin/nologin nginx || return 1
     fi
-    usermod -aG xray-nginx nginx
+    usermod -aG xray-nginx nginx || return 1
     if id -u xray >/dev/null 2>&1; then
         if ! id -nG xray | tr ' ' '\n' | grep -Fxq xray-nginx; then
             xray_group_changed=1
         fi
-        usermod -aG xray-nginx xray
+        usermod -aG xray-nginx xray || return 1
     fi
 
-    install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx
-    install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx/tcmalloc
-    install -d -m 0755 /etc/tmpfiles.d
-    cat >/etc/tmpfiles.d/xray-nginx-shm.conf <<EOF
+    install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx || return 1
+    install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx/tcmalloc || return 1
+    install -d -m 0755 /etc/tmpfiles.d || return 1
+    cat >"${TMPFILE_DIR}/xray-nginx-shm.conf" <<EOF || return 1
 d /dev/shm/nginx 2770 nginx xray-nginx -
 d /dev/shm/nginx/tcmalloc 2770 nginx xray-nginx -
 EOF
-    systemd-tmpfiles --create /etc/tmpfiles.d/xray-nginx-shm.conf
+    install_nginx_file_atomically "${TMPFILE_DIR}/xray-nginx-shm.conf" /etc/tmpfiles.d/xray-nginx-shm.conf 644 || return 1
+    systemd-tmpfiles --create /etc/tmpfiles.d/xray-nginx-shm.conf || return 1
 
     # 使用 here document 创建服务文件内容
-    cat >/etc/systemd/system/nginx.service <<EOF
+    cat >"${TMPFILE_DIR}/nginx.service" <<EOF || return 1
+# Managed by Xray-script
 [Unit]
 Description=The NGINX HTTP and reverse proxy server
 After=syslog.target network-online.target remote-fs.target nss-lookup.target
@@ -946,11 +1096,11 @@ ExecStartPre=/usr/bin/install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx
 ExecStartPre=/usr/bin/install -d -o nginx -g xray-nginx -m 2770 /dev/shm/nginx/tcmalloc
 ExecStartPre=/bin/rm -f /dev/shm/nginx/default_backend.sock /dev/shm/nginx/cdn_to_nginx.sock /dev/shm/nginx/xray_reality_to_nginx.sock
 # 测试配置文件
-ExecStartPre=/usr/sbin/nginx -t -q -g 'daemon on; master_process on;'
+ExecStartPre=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -t -q -g 'daemon on; master_process on;'
 # 启动 Nginx
-ExecStart=/usr/sbin/nginx -g 'daemon on; master_process on;'
+ExecStart=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -g 'daemon on; master_process on;'
 # 重载 Nginx
-ExecReload=/usr/sbin/nginx -g 'daemon on; master_process on;' -s reload
+ExecReload=/usr/sbin/nginx -c /usr/local/nginx/conf/nginx.conf -g 'daemon on; master_process on;' -s reload
 # 停止 Nginx
 ExecStop=/bin/kill -s QUIT \$MAINPID
 TimeoutStopSec=5
@@ -960,24 +1110,25 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload # 重新加载 systemd 配置以使新服务生效
+    install_nginx_file_atomically "${TMPFILE_DIR}/nginx.service" /etc/systemd/system/nginx.service 644 || return 1
+    systemctl daemon-reload || return 1
 
     # 旧 unit 的 UMask 只有完整重启 master 才会生效；同时让 Xray 获取新增的
     # supplementary group，并恢复此前因目录/权限问题进入 failed 的服务。
     if [[ "${migrate_existing_unit}" -eq 1 ]]; then
         if systemctl is-active --quiet nginx; then
-            systemctl restart nginx
+            systemctl restart nginx || return 1
         elif systemctl is-failed --quiet nginx; then
-            systemctl reset-failed nginx
-            systemctl start nginx
+            systemctl reset-failed nginx || return 1
+            systemctl start nginx || return 1
         fi
     fi
     if [[ "${migrate_existing_unit}" -eq 1 || "${xray_group_changed}" -eq 1 ]]; then
         if systemctl is-active --quiet xray; then
-            systemctl restart xray
+            systemctl restart xray || return 1
         elif systemctl is-failed --quiet xray; then
-            systemctl reset-failed xray
-            systemctl start xray
+            systemctl reset-failed xray || return 1
+            systemctl start xray || return 1
         fi
     fi
     print_info "$(t '.nginx.service.complete')"
@@ -1065,27 +1216,36 @@ function main() {
     # 系统版本检查只挡编译/安装：--help、--purge、--service-config 在不被支持的
     # 系统上仍应可用，否则用户连卸载旧 Nginx 都做不到。
     case "${action}" in
+    install) require_managed_nginx install || return 1 ;;
+    purge) require_managed_nginx owned || return 1 ;;
+    service-config)
+        require_managed_nginx owned && nginx_candidate_version /usr/sbin/nginx >/dev/null || return 1
+        ;;
+    update) require_managed_nginx || return 1 ;;
+    esac
+    case "${action}" in
     install)
-        check_os
+        check_os || return 1
         if [[ "${IS_PREBUILT}" =~ ^[Yy]$ ]]; then
-            prebuilt_install       # 从 GitHub Releases 下载预编译版本
+            prebuilt_install || return $?
         else
-            compile_dependencies   # 安装编译依赖
-            source_install         # 编译并安装
+            compile_dependencies || return 1
+            source_install || return 1
         fi
-        systemctl_config_nginx # 配置 systemd 服务
+        systemctl_config_nginx || return 1
         ;;
     update)
-        check_os
-        # 必须在替换 BoringSSL 二进制或 USR2 平滑升级之前迁移旧配置。
-        migrate_nginx_runtime_config
-        if [[ "${IS_PREBUILT}" =~ ^[Yy]$ ]]; then
-            prebuilt_install       # 从 GitHub Releases 下载最新预编译版本覆盖
+        check_os || return 1
+        local method
+        method="$(nginx_build_method)" || return 1
+        if [[ "${IS_PREBUILT}" =~ ^[Yy]$ || "${method}" == prebuilt ]]; then
+            prebuilt_install || return $?
         else
-            compile_dependencies # 安装/更新依赖 (如果需要)
-            source_update        # 检查并更新
+            source_update || return 1
         fi
-        systemctl_config_nginx # 更新时同步迁移 systemd 服务和共享目录
+        if [[ "${NGINX_CHANGED}" == 1 ]]; then
+            systemctl_config_nginx || return 1
+        fi
         ;;
     service-config)
         systemctl_config_nginx # 重新生成 systemd 服务和共享目录配置

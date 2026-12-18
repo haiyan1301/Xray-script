@@ -177,6 +177,8 @@ cert_restore_pair "$cert_dir" "$backup_dir" 1 1
         body = definitions("service/nginx.sh", "_error_detect", "source_install") + r'''
 NGINX_PATH="${TEST_WORK}/nginx"
 source_compile() { return 0; }
+NGINX_SOURCE_VERSION=nginx-1.31.11
+nginx_candidate_version() { echo 1.31.11; }
 t() { printf '%s\n' "$1"; }
 print_info() { :; }
 print_error() { printf '%s\n' "$*" >&2; exit 1; }
@@ -253,6 +255,7 @@ log_warn() { printf '%s\n' "$*" >&2; }
 _warp_container_state() { printf 'running\n'; }
 docker() {
     printf '%s\n' "$*" >>"${TEST_WORK}/commands"
+    if [[ "$1" == inspect ]]; then echo exited:no; fi
     return 0
 }
 disable_warp
@@ -266,6 +269,7 @@ disable_warp
                 "info",
                 "update --restart=no xray-script-warp",
                 "stop xray-script-warp",
+                "inspect --format={{.State.Status}}:{{.HostConfig.RestartPolicy.Name}} xray-script-warp",
             ],
         )
 

@@ -255,22 +255,24 @@
     },
     "warp": {
       "status": "WARP PROXY 没有开启，无法添加 WARP 分流",
+      "port_conflict": "TCP 端口 40001 与 WARP 代理冲突，请更换入站端口。",
       "rules_pending": "WARP Proxy 未开启：分流规则已保存，开启 WARP 后自动生效",
       "unavailable": "WARP Proxy 已开启，但容器不可用，无法应用配置",
       "repair_hint": "请到【自定义分流 → 重置 WARP Proxy】执行修复，或查看日志：docker logs --tail 100 xray-script-warp",
       "enabled": "WARP Proxy 已开启，当前状态: 已启用（端点 127.0.0.1:40001）",
       "disabled_keep_rules": "WARP Proxy 已关闭；已有 WARP 分流规则已保留，重新开启后继续生效",
       "disable_no_docker": "WARP Proxy 配置已关闭；未检测到 Docker，容器状态未处理",
-      "disable_container_fail": "WARP Proxy 配置已关闭，但停止容器失败；请检查 Docker 服务状态",
+      "disable_container_fail": "WARP 分流已关闭，无法确认容器已停止且自动重启已禁用。请检查 Docker 状态。",
       "enable_fail": "开启 WARP 失败",
       "reset_none": "WARP Proxy 未启用，且未发现 WARP 容器，无需重置",
       "reset_mode_prompt": "请选择重置方式 [1=保留 WARP 注册身份，仅重建镜像/容器（默认）；2=重新注册 WARP 身份]: ",
       "reset_mode_keep": "保留 WARP 注册身份",
-      "reset_mode_new": "重新注册 WARP 身份（会注销旧设备）",
+      "reset_mode_new": "重新注册 WARP 身份（提交成功后尝试注销旧设备）",
       "reset_mode_invalid": "请输入 1 或 2",
       "reset_keep_done": "WARP Proxy 已重建（保留原注册身份），当前状态: 已启用",
       "reset_new_done": "WARP Proxy 已重建并重新注册，当前状态: 已启用",
       "reset_recovered": "重置 WARP 失败，已回滚到原有 WARP 状态",
+      "reset_recovery_failed": "重置和回滚均未完成，无法确认 WARP 分流是否可用。请检查 Xray 配置和容器状态。",
       "reset_rollback_fail": "重置 WARP 失败且回滚不完整；为避免分流黑洞已关闭 WARP 配置，请再次执行重置修复",
       "disable_config_fail": "关闭 WARP 时更新 Xray 配置失败，WARP 仍处于开启状态，请重试；若持续失败请执行重置 WARP 修复",
       "log_clean_warn": "清理 WARP 容器日志失败，继续执行重置",
@@ -290,7 +292,7 @@
       "install_mode_compile": "本地从源码编译 (较慢，需要编译工具)",
       "install_mode_invalid": "请选择 1 或 2",
       "version_detect_fail": "无法读取 Nginx 版本；预编译二进制可能与当前系统不兼容",
-      "path_invalid": "配置的 XHTTP 路径无效，未修改 Nginx",
+      "path_invalid": "XHTTP 路径无效。Nginx 路径段不能以点开头。",
       "domain_invalid": "域名无效或过长（用作文件名时不得超过 ${DOMAIN_FILENAME_MAX_LENGTH} 个字符）：",
       "path_sync_fail": "同步受管 Nginx XHTTP 路径失败：",
       "config_invalid": "Nginx 配置校验失败",
@@ -358,6 +360,8 @@
     },
     "cdn_split": {
       "domain_invalid": "上行或下行 CDN 域名为空或格式无效",
+      "mode_invalid": "stream-one 不支持独立下行连接。请使用 auto、packet-up 或 stream-up，或清空下行域名。",
+      "sni_duplicate": "SNI 主域名和 CDN 域名不能相同",
       "domain_duplicate": "上行 CDN 与下行 CDN 域名不能相同",
       "cert_invalid": "下行 CDN 的 TLS 证书无效、已过期、密钥不匹配或未覆盖该域名",
       "config_fail": "下行 CDN 更新失败，已恢复原配置和运行时文件",
@@ -544,7 +548,8 @@
     "qr": "二维码",
     "uplink_address": "上行地址       ",
     "downlink_address": "下行地址       ",
-    "cdn_split_mode_tip": "提示：独立上下行连接建议使用 packet-up 或 stream-up；auto 仍可用，stream-one 不保证形成独立上下行连接。"
+    "stream_one_single": "stream-one 不支持独立下行连接，本次仅输出上行域名的单连接链接。",
+    "cdn_split_mode_tip": "需要独立上下行连接时，建议选择 packet-up 或 stream-up。"
   },
   "check": {
     "ip": {
@@ -591,6 +596,7 @@
       "space_error": "路径不能包含空格：",
       "length_error": "路径长度不能超过 128 个字符：",
       "char_error": "路径包含非法字符（只允许字母、数字、斜杠、连字符、下划线、点）：",
+      "dot_segment_error": "路径段不能为 . 或 ..",
       "double_slash_error": "路径不能包含连续斜杠：",
       "root_error": "路径不能使用根目录 / ：",
       "slash_error": "XHTTP 路径必须以 / 开头和结尾："
@@ -675,6 +681,7 @@
         "success": "WARP 容器已启用 (端点: ${warp_host})",
         "fail": "WARP 容器已启动，但 ${timeout} 秒内未进入 Connected 状态",
         "recreate": "检测到 WARP 镜像或容器配置已更新，正在保留注册数据重建容器",
+        "registration_pending": "首次注册可能还在进行，WARP 分流尚未开启。确认分流关闭后，可用以下命令取消等待并停止容器。",
         "logs_hint": "请查看容器日志：docker logs --tail 100 xray-script-warp",
         "start_fail": "WARP 容器创建或启动失败"
       },
@@ -797,6 +804,7 @@
     }
   },
   "nginx": {
+    "ownership_conflict": "无法确认 Nginx 二进制、配置或服务单元由本脚本管理。已停止操作，请保留现有服务并检查冲突。",
     "compile": {
       "install_deps": "正在安装编译依赖项...",
       "fetch_versions": "检索 Nginx 最新版本，BoringSSL 使用 main 分支。",
@@ -813,6 +821,9 @@
       "start_install": "安装 Nginx。"
     },
     "prebuilt": {
+      "digest_failed": "归档来源或 SHA-256 校验失败，已中止安装。",
+      "incompatible": "预编译 Nginx 与当前系统不兼容或缺少所需模块，已保留原安装。",
+      "compile_prompt": "改为本机源码编译吗？这需要安装编译依赖并占用额外时间和内存。 [y/N]",
       "downloading": "正在从 GitHub Releases 下载预编译的 Nginx+BoringSSL 二进制文件...",
       "fetch_fail": "获取 GitHub Release 信息失败，请检查网络连接。",
       "no_release": "GitHub Releases 中未找到预编译的 Nginx 二进制文件，请改用源码编译。",
@@ -820,6 +831,9 @@
       "install_ok": "预编译 Nginx+BoringSSL 二进制文件安装成功。"
     },
     "update": {
+      "unchanged": "Nginx 构建没有变化，跳过安装和重启。",
+      "prune_failed": "Nginx 备份清理未完成，请检查备份目录。",
+      "revision_failed": "无法确认 Nginx 或依赖版本，已停止更新。",
       "fetch_versions": "检索 Nginx 最新版本。",
       "read_current_versions": "读取 Nginx 当前版本。",
       "check_update": "判断是否需要更新。",

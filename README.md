@@ -73,14 +73,16 @@
 2. CDN/SNI 自动申请证书时，请确保 VPS 的 HTTP(80) 与 HTTPS(443) 端口开放，并暂时关闭 CDN 代理。证书失败会立即中止，不会生成不可用配置。
 3. HY2 使用 UDP；除开放所选 UDP 端口外，还需确认服务商安全组允许 UDP。
 4. 选择自行填写证书路径时，请确保 fullchain/privkey 文件存在可读，否则流程会中止且不会自动回退到 ACME 申请。
-5. CDN 的 Nginx 后端会重建托管站点；Xray 直连后端会停止并禁用 Nginx、移除其自动更新任务，由 Xray 直接监听 443，以节省低配 VPS 的内存和后台进程。
+5. CDN 的 Nginx 后端会重建托管站点。切换到 Xray 直连后端时，脚本会停用原先托管的 Nginx，并移除对应的更新任务，由 Xray 直接监听 443。
 6. 上下行分离详情请看 [XHTTP: Beyond REALITY][XHTTP] 与 [xhttp 五合一配置][xhttp 五合一配置] 了解。
 7. 使用 SNI 获取证书时遇到 【Could not get nonce, let's try again】 请查看 [ZeroSSL 状态页](https://status.zerossl.com/)，大概率是 ZeroSSL 的【Free ACME Service】处于 【Service disruption】或【Service outage】状态。
 8. WARP Proxy 说明：
    1. 【管理配置】->【自定义分流】->【开/关 WARP Proxy】用于开启/关闭。关闭 WARP 时**已配置的 WARP 分流规则会保留**，重新开启后继续生效；容器重启策略会同步改为手动，主机/Docker 重启后不会自动恢复。
-   2. 【重置 WARP Proxy】会重建镜像与容器：默认**保留当前 WARP 注册身份**（只重建，不更换账号）；也可选择重新注册（会尝试注销旧设备并申请新账号，请勿频繁操作）。
+   2. 【重置 WARP Proxy】默认保留注册身份。选择重新注册时，脚本将旧数据单独保存，验证新容器和 Xray 配置并完成提交后，才会尝试注销旧设备。注销失败会提示旧设备可能仍在 Cloudflare。原来关闭 WARP 时，重置还会确认容器已停止且自动重启已禁用。
    3. 脚本升级后首次开启 WARP 会自动检测镜像内容指纹并按需重建镜像/容器（保留注册数据），升级后无需手动重置即可让新的容器启动逻辑生效。
    4. WARP Proxy 仅提供 TCP 代理（proxy 模式不支持 UDP），QUIC、游戏等 UDP 流量不保证可用。
+   5. 启用 WARP 后，`127.0.0.1:40001/tcp` 由容器使用。请选择其他 TCP 入站端口。屏蔽规则优先于重叠的 WARP 分流规则，开启或关闭中转都一样。调整分流或 WARP 会保留 Xray 原有的运行和开机启动状态。
+   6. 首次启用超时后，容器可能还在完成注册，分流仍关闭。可用 `docker logs --tail 100 xray-script-warp` 查看进度，确认就绪后重新选择开启。要取消等待，先确认 WARP 分流已关闭，再在脚本安装目录执行 `bash service/docker.sh --disable-warp`。关闭时 Docker 状态无法确认，也可用这条命令重试。
 9. Xray 直连 CDN 要求 CDN 使用 HTTPS 回源（Cloudflare 为 Full 或 Full (strict)，不能使用 Flexible）；使用流式 XHTTP 时还需在 CDN 开启 HTTP/2/gRPC。建议在 VPS 防火墙/安全组中将源站 443 仅放行 CDN 回源 IP；该模式不提供伪装站点或 Cloudreve。
 10. v2026.07.28 修复 CDN 路径未同步 Nginx、多节点纯 HY2 误显示 VLESS enc、HY2 证书失败后仍生成配置，以及 ACME 邮箱误校验、X25519 新版输出解析、服务失败后仍继续分享和脚本自更新误降级等安装流程问题。
 11. v2026.08.16 修复 ACME ECC 证书列表解析、HY2/CDN 证书复用选择和重复申请失败问题；重新申请证书会强制使用 `--force`，复用证书则只重新部署已有 ACME 证书。
@@ -93,6 +95,7 @@
 18. v2026.09.12 修复 CDN 使用 Nginx 回源时误删 `stream.conf` 导致公网 443 未监听的问题；该模式现在会正确生成并加载 TCP 443 分流配置，CDN 直连 Xray 模式仍由 Xray 负责监听 443。
 19. v2026.11.11 WARP 全链路修复：就绪判定改为 WARP 隧道 `Connected` + ready 标记（不再只探 socat 端口）、开启/重置超时可配且失败不再静默退出；镜像按内容指纹自动重建并在升级后自动迁移旧容器（保留 WARP 注册数据）；端点固定发布到 `127.0.0.1:40001`；关闭 WARP 保留已有分流规则且重启 Docker/主机不会让容器复活；重置支持「保留注册身份」/「重新注册」两种模式；卸载会清理 WARP 容器/镜像/注册数据；修复关闭 WARP 时会永久删除分流规则、状态栏误报等问题。
 20. v2026.11.15 新增出站中转：粘贴分享链接自动导入独立协议节点，支持全流量/域名策略、TCP/UDP 测试与事务回滚；发现运行 JSON 的手工出站或路由变化时停止覆盖。详见 [中转说明](docs/relay.md)。
+21. v2026.12.17 修复 WARP 重置和分流、Nginx 站点切换与回滚、上下行分享链接，以及卸载后无法重装的问题。
 
 ## 分享链接
 
@@ -115,7 +118,9 @@ CDN 独立模式的配置字段为 `.nginx.cdn`（上行）和 `.nginx.cdnDown`�
 
 填写 `cdnDown` 后，CDN 分享链接仍以 `.nginx.cdn` 作为 `address`、`serverName` 和 `host`，并在 URL 编码的 XHTTP `extra` 中生成 `downloadSettings`。下行设置的 `address`、`serverName`、`host` 来自 `.nginx.cdnDown`，使用 443/TLS/XHTTP、H2 ALPN、Chrome 指纹，并复用相同的 path 和 mode；现有 XHTTP 混淆字段会与它合并。没有下行域名时不会生成该字段，继续保持单 CDN 链接。
 
-`auto` 模式仍然可用，但它不保证客户端建立真正独立的上下行连接；需要明确上下行分离时优先选择 `packet-up` 或 `stream-up`，`stream-one` 不保证形成独立连接。
+需要独立上下行时可选择 `packet-up` 或 `stream-up`。`auto` 由客户端决定是否分离。`stream-one` 只支持单连接，不能配置独立下行域名。旧版双域名配置在此模式下只导出上行域名的单 CDN 链接，SNI 会跳过两条分离链接。
+
+XHTTP 路径不能包含单独的 `.` 或 `..` 路径段。Nginx 后端还会拒绝以点开头的路径段，包括 `/.well-known/`，避免与隐藏文件和证书验证规则冲突。`/v1.2/api/` 可用。
 
 Nginx 后端会为两个域名生成各自的 443 TLS 站点，两个站点使用相同的 XHTTP path、伪装站点和 Unix socket。Xray 直连后端只保留一个 XHTTP TLS 入站，并在同一个 `tlsSettings.certificates` 数组中写入一套或两套证书，由 SNI 选择证书。两侧可分别申请证书或分别填写自定义证书；同一张覆盖两个域名的证书可以复用。CDN 必须使用 HTTPS 回源（Cloudflare 使用 Full 或 Full (strict)，不能使用 Flexible）。
 
@@ -238,7 +243,9 @@ WARP Proxy : 已启用
 
 CDN/SNI 的域名和证书可在「管理配置 -> CDN / SNI 站点管理」中维护；伪装站点仅在 Nginx 后端提供。低资源模式可重新配置后端或单独续签/加载 Xray 证书。
 
-更换为非 CDN/SNI 协议后，Nginx 将停止服务但继续保留；切换到 CDN 的 Xray 直连后端时也会停止并禁用 Nginx。
+离开 Nginx 后端时，脚本只停用自己管理的 Nginx，保留安装目录。检测到系统包、其他服务单元或自定义覆盖配置时会停止接管。请先确认现有站点用途和 443 端口归属。WARP 和分流设置不会停用独立网站。
+
+重装或改域名时，脚本在启用新站点前保存受影响的站点、链接、证书和配置。失败后会恢复这些文件并重新加载原站点。如果服务仍无法恢复，请按提示保留恢复目录。目录中可能含私钥，切勿公开。默认 80 端口为证书验证保留，普通请求可能被默认站点以 444 关闭。
 
 ### 安装时长参考
 
@@ -260,14 +267,11 @@ CDN/SNI 的域名和证书可在「管理配置 -> CDN / SNI 站点管理」中�
 
 ### Nginx 安装方式
 
-默认下载预编译版本，也可在安装时选择本地源码编译。源码编译耗时更长，但可针对当前系统构建。
+默认从 GitHub Releases 下载预编译包。安装前会检查 SHA-256、版本、所需模块和本机运行库。旧版包可能要求更高版本的 glibc。若无法运行，可按提示选择本地编译，无需替换系统 glibc。新版发布流程在 Debian 12 容器中构建。
 
-编译相比直接安装二进制文件的优点有：
+手动和定时更新会沿用原安装方式。预编译包按发布标识和摘要检查，源码构建按 Nginx 版本、BoringSSL 和 Brotli 修订、编译选项检查。安装记录位于 `/usr/local/nginx/.xray-script-build.json`。旧版源码安装首次检查时可能需要编译一次。产物未变时跳过替换和重启。
 
-1. 运行效率高 (编译时采用了-O3优化)
-2. 软件版本新
-
-缺点就是编译耗时长。
+`/usr/local/nginx/backups/` 保留最近两份有成功标记的更新备份。旧版本未标记的备份和回滚失败的恢复目录需自行确认后处理。
 
 ## 安装位置
 

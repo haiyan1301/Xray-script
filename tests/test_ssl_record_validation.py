@@ -21,7 +21,7 @@ class SSLRecordValidationTests(unittest.TestCase):
         # checkout through WSL, without rewriting any checked-in dependency.
         for relative in [
             "service/ssl.sh", "lib/i18n.sh", "lib/log.sh", "lib/system.sh",
-            "lib/cert.sh", "lib/transaction.sh", "i18n/zh.json",
+            "lib/cert.sh", "lib/transaction.sh", "lib/nginx.sh", "i18n/zh.json",
         ]:
             target = self.repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +67,19 @@ sys.exit(int(os.environ.get('MOCK_ACTION_STATUS', '0')))
 
     def clear_calls(self):
         self.log.write_text("")
+
+    def test_issue_and_reload_refuse_unmanaged_nginx(self):
+        service = self.work / "systemctl"
+        service.write_text('#!/bin/sh\\ntouch "$MOCK_CALLS"\\nexit 0\\n')
+        service.chmod(0o755)
+        for action in ["--issue", "--reload-managed-nginx"]:
+            with self.subTest(action=action):
+                result = self.run_cli(action, "test.example.com",
+                                      env={"SSL_SYSTEMCTL_COMMAND_OVERRIDE": str(service)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.log.exists(), result.stderr)
+                self.assertNotIn("No such file", result.stderr)
+                self.assertNotIn("command not found", result.stderr)
 
     def test_record_actions_accept_wildcard_ipv4_ipv6_and_dns_primary(self):
         for primary in ["*.example.com", "192.0.2.11", "2001:db8::1", "::ffff:192.0.2.11", "example.com"]:

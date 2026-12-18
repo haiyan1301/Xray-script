@@ -255,22 +255,24 @@
     },
     "warp": {
       "status": "WARP PROXY is disabled, unable to add WARP routing",
+      "port_conflict": "TCP port 40001 conflicts with WARP. Choose another inbound port.",
       "rules_pending": "WARP Proxy is disabled: routing rules have been saved and will take effect after WARP is enabled.",
       "unavailable": "WARP Proxy is enabled but the container is unavailable; configuration cannot be applied.",
       "repair_hint": "Run 【Custom Routing -> Reset WARP Proxy】 to repair, or check logs: docker logs --tail 100 xray-script-warp",
       "enabled": "WARP Proxy enabled, current state: enabled (endpoint 127.0.0.1:40001)",
       "disabled_keep_rules": "WARP Proxy disabled; existing WARP routing rules were kept and will take effect again after re-enabling.",
       "disable_no_docker": "WARP Proxy disabled in configuration; Docker was not found, container state was not changed.",
-      "disable_container_fail": "WARP Proxy disabled in configuration, but stopping the container failed; check the Docker service.",
+      "disable_container_fail": "WARP routing is off. Could not confirm the container was stopped with restart disabled. Check Docker.",
       "enable_fail": "Failed to enable WARP.",
       "reset_none": "WARP Proxy is not enabled and no WARP container was found; nothing to reset.",
       "reset_mode_prompt": "Reset mode [1=keep WARP registration, rebuild image/container only (default); 2=re-register WARP identity]: ",
       "reset_mode_keep": "keep WARP registration",
-      "reset_mode_new": "re-register WARP identity (old device will be deregistered)",
+      "reset_mode_new": "Re-register WARP and attempt to retire the old device after commit",
       "reset_mode_invalid": "Enter 1 or 2",
       "reset_keep_done": "WARP Proxy rebuilt (registration kept), current state: enabled",
       "reset_new_done": "WARP Proxy rebuilt and re-registered, current state: enabled",
       "reset_recovered": "WARP reset failed; rolled back to the previous WARP state.",
+      "reset_recovery_failed": "WARP reset and recovery failed. Check the Xray configuration and container before relying on WARP routes.",
       "reset_rollback_fail": "WARP reset failed and rollback was incomplete; WARP was disabled in configuration to avoid routing blackholes. Run reset again to repair.",
       "disable_config_fail": "Failed to update the Xray configuration while disabling WARP; WARP is still enabled. Retry, or run Reset WARP Proxy if it keeps failing.",
       "log_clean_warn": "Failed to clear WARP container logs; continuing with the reset",
@@ -290,7 +292,7 @@
       "install_mode_compile": "Compile from source locally (slow, requires build tools)",
       "install_mode_invalid": "Select 1 or 2",
       "version_detect_fail": "Unable to read the Nginx version; the prebuilt binary may be incompatible with this system",
-      "path_invalid": "The configured XHTTP path is invalid; Nginx was not changed",
+      "path_invalid": "Invalid XHTTP path. Nginx path segments cannot start with a dot.",
       "domain_invalid": "Invalid or too-long domain (must not exceed ${DOMAIN_FILENAME_MAX_LENGTH} characters when used as a filename): ",
       "path_sync_fail": "Failed to synchronize the managed Nginx XHTTP path:",
       "config_invalid": "Nginx configuration validation failed",
@@ -358,6 +360,8 @@
     },
     "cdn_split": {
       "domain_invalid": "The uplink or downlink CDN domain is empty or invalid",
+      "mode_invalid": "Separate downloads require auto, packet-up or stream-up. Clear the download domain to use stream-one.",
+      "sni_duplicate": "The SNI origin and CDN domains must be different",
       "domain_duplicate": "The uplink and downlink CDN domains must be different",
       "cert_invalid": "The downlink CDN TLS certificate is invalid, expired, mismatched, or does not cover the domain",
       "config_fail": "The downlink CDN update failed; the previous config and runtime files were restored",
@@ -544,7 +548,8 @@
     "qr": "QR Code",
     "uplink_address": "uplink address  ",
     "downlink_address": "downlink address",
-    "cdn_split_mode_tip": "Tip: use packet-up or stream-up for independent uplink/downlink connections. auto remains supported; stream-one does not guarantee separate connections."
+    "stream_one_single": "Exporting a single connection to the uplink domain because stream-one cannot use separate downloads.",
+    "cdn_split_mode_tip": "Use packet-up or stream-up for separate connections."
   },
   "check": {
     "ip": {
@@ -591,6 +596,7 @@
       "space_error": "Path cannot contain spaces: ",
       "length_error": "Path length cannot exceed 128 characters: ",
       "char_error": "Path contains invalid characters (only letters, digits, /, -, _, . allowed): ",
+      "dot_segment_error": "Path segments cannot be . or ..",
       "double_slash_error": "Path cannot contain consecutive slashes: ",
       "root_error": "Path cannot use root /: ",
       "slash_error": "XHTTP path must start and end with /: "
@@ -675,6 +681,7 @@
         "success": "WARP container enabled (endpoint: ${warp_host})",
         "fail": "WARP container started but did not reach Connected state within ${timeout} seconds",
         "recreate": "WARP image or container configuration changed; recreating the container while keeping registration data",
+        "registration_pending": "Initial registration may still be in progress. WARP routing is off. To cancel and stop the container, confirm routing is disabled and run the following command.",
         "logs_hint": "Check container logs: docker logs --tail 100 xray-script-warp",
         "start_fail": "Failed to create or start the WARP container"
       },
@@ -797,6 +804,7 @@
     }
   },
   "nginx": {
+    "ownership_conflict": "Cannot verify the managed Nginx executable, configuration or service unit. Check for a conflicting installation before continuing.",
     "compile": {
       "install_deps": "Installing compilation dependencies...",
       "fetch_versions": "Fetching the latest Nginx version; BoringSSL uses the main branch.",
@@ -813,6 +821,9 @@
       "start_install": "Installing Nginx."
     },
     "prebuilt": {
+      "digest_failed": "Nginx release URL or SHA-256 verification failed. Installation stopped.",
+      "incompatible": "The prebuilt Nginx cannot run here or lacks required modules. The installation was left unchanged.",
+      "compile_prompt": "Compile locally? This installs build dependencies and needs additional time and memory. [y/N]",
       "downloading": "Downloading pre-compiled Nginx+BoringSSL binary from GitHub Releases...",
       "fetch_fail": "Failed to fetch release information from GitHub. Check network connectivity.",
       "no_release": "No pre-compiled Nginx binary found in GitHub Releases. Please use source compilation instead.",
@@ -820,6 +831,9 @@
       "install_ok": "Pre-compiled Nginx+BoringSSL binary installed successfully."
     },
     "update": {
+      "unchanged": "Nginx build is unchanged. Skipping installation and restart.",
+      "prune_failed": "Could not prune Nginx backups. Check the backup directory.",
+      "revision_failed": "Could not verify the Nginx version or dependency revisions. Update stopped.",
       "fetch_versions": "Fetching the latest Nginx version.",
       "read_current_versions": "Reading the current Nginx version.",
       "check_update": "Checking if an update is needed.",

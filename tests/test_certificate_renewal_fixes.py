@@ -79,6 +79,7 @@ elif '--install-cert' in args:
         self.body += r'''
 ACME_PATH="${HOME}/.acme.sh/acme.sh"
 CUR_FILE=handler
+nginx_layout_matches() { return 0; }
 build_certificate_reload_command() { printf 'true'; }
 cert_set_permissions() { :; }
 reload_certificate_consumer() { :; }

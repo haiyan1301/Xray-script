@@ -53,6 +53,50 @@ show_sni_config
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return {row["tag"]: urlsplit(row["link"]) for row in map(json.loads, result.stdout.splitlines())}, runtime
 
+    def test_stream_one_sni_only_exports_supported_transports(self):
+        links, _ = self.sni_links(mode="stream-one")
+        self.assertEqual(set(links), {"sni_vision_reality", "sni_xhttp_reality", "sni_xhttp_cdn"})
+        for link in links.values():
+            query = parse_qs(link.query)
+            self.assertNotIn("downloadSettings", json.loads(query.get("extra", ["{}"])[0]))
+
+    def test_split_cdn_links_round_trip_for_both_backends(self):
+        state = json.loads((ROOT / "config.json").read_text())
+        state["xray"].update(tag="CDN", port=443)
+        state["nginx"].update(cdn="up.example.org", cdnDown="down.example.org")
+        runtime = json.loads((ROOT / "config/xray/CDN.json").read_text())
+        inbound = runtime["inbounds"][1]
+        inbound["settings"]["clients"][0]["id"] = "d2b823b9-5983-41b1-9297-1beb939a5954"
+        xhttp = inbound["streamSettings"]["xhttpSettings"]
+        with tempfile.TemporaryDirectory() as d:
+            script, config = Path(d) / "script.json", Path(d) / "config.json"
+            env = os.environ | {"SCRIPT_CONFIG_PATH_OVERRIDE": str(script), "XRAY_CONFIG_PATH_OVERRIDE": str(config)}
+            for backend, mode in (("nginx", "packet-up"), ("xray", "stream-up"), ("nginx", "stream-one")):
+                state["xray"]["cdnBackend"] = backend
+                xhttp.update(path="/v1.2/", mode=mode, xPaddingKey="padding")
+                script.write_text(json.dumps(state))
+                config.write_text(json.dumps(runtime))
+                result = subprocess.run(
+                    ["bash", "-c", 'source core/share.sh; load_i18n; cache_json_data && '
+                     'get_common_config 1 up.example.org && get_cdn_share_link && echo "$SHARE_LINK"'],
+                    cwd=ROOT, capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                link = urlsplit(result.stdout.strip())
+                self.assertEqual(link.hostname, "up.example.org")
+                query = parse_qs(link.query)
+                extra = json.loads(query["extra"][0])
+                if mode == "stream-one":
+                    self.assertNotIn("downloadSettings", extra)
+                    self.assertIn("stream-one", result.stderr)
+                    continue
+                down = extra.pop("downloadSettings")
+                self.assertEqual(down["address"], "down.example.org")
+                self.assertEqual(down["tlsSettings"]["serverName"], down["address"])
+                self.assertEqual(down["xhttpSettings"]["extra"], extra)
+                self.assertEqual(down["xhttpSettings"]["mode"], mode)
+                self.assertEqual(down["xhttpSettings"]["path"], "/v1.2/")
+
     def test_sni_reality_download_uses_cdn_tls_uplink(self):
         links, _ = self.sni_links()
         self.assertEqual(len(links), 5)

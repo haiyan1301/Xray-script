@@ -197,25 +197,25 @@ function _warp_image_assets_label() {
 
 # =============================================================================
 # 函数名称: _warp_container_state
-# 功能描述: 返回 WARP 容器状态：missing / running / stopped。
-#           只凭 docker inspect 判定；docker daemon 是否可用由调用方先用
-#           docker_ready / _warp_status 区分，避免把 daemon 故障当成容器不存在。
-# 参数:
-#   $1: 容器名（默认 WARP_NAME）
-# 返回值: 0（状态写到 stdout）
-# =============================================================================
-# shellcheck disable=SC2120 # 可选参数 $1 仅用于测试/复用，生产调用方不传参
+# Only a successful second query can distinguish an absent container from
+# a transient inspect failure. An indeterminate state must abort mutations.
+# shellcheck disable=SC2120
 function _warp_container_state() {
     local container_name="${1:-${WARP_NAME}}"
-    local container_status=''
+    local container_status='' names=''
 
-    container_status="$(docker inspect --format='{{.State.Status}}' "${container_name}" 2>/dev/null)" || {
+    if ! container_status="$(docker inspect --format='{{.State.Status}}' "${container_name}" 2>/dev/null)"; then
+        names="$(docker container ls --all --format '{{.Names}}' 2>/dev/null)" || return 1
+        if grep -Fxq -- "${container_name}" <<<"${names}"; then
+            return 1
+        fi
         printf 'missing\n'
         return 0
-    }
+    fi
     case "${container_status}" in
     running | restarting | paused) printf 'running\n' ;;
-    *) printf 'stopped\n' ;;
+    exited | created) printf 'stopped\n' ;;
+    *) return 1 ;;
     esac
 }
 
@@ -448,7 +448,7 @@ function enable_warp() {
     print_info "$(t '.docker.warp.enable.start')"
     build_warp || return 1
 
-    container_state="$(_warp_container_state)"
+    container_state="$(_warp_container_state)" || return 1
     case "${container_state}" in
     missing)
         _warp_run_container "${WARP_IMAGE}" || {
@@ -483,6 +483,10 @@ function enable_warp() {
     timeout="${WARP_READY_TIMEOUT:-240}"
     if ! container_ip="$(wait_for_warp "${WARP_NAME}" "${timeout}")"; then
         log_error "$(t '.docker.warp.enable.fail' | sed "s/\${timeout}/${timeout}/g")"
+        if [[ "${container_state}" == missing ]]; then
+            log_tip "$(t '.docker.warp.enable.registration_pending')"
+            printf 'bash %q --disable-warp\n' "${PROJECT_ROOT}/service/docker.sh" >&2
+        fi
         log_tip "$(t '.docker.warp.enable.logs_hint')"
         return 1
     fi
@@ -499,19 +503,22 @@ function enable_warp() {
 # 返回值: 0-已停止或本来就不存在；1-操作失败
 # =============================================================================
 function disable_warp() {
-    local container_state=''
+    local container_state='' status=0
 
     docker info >/dev/null 2>&1 || return 1
-    container_state="$(_warp_container_state)"
+    container_state="$(_warp_container_state)" || return 1
     [[ "${container_state}" != 'missing' ]] || return 0
 
     if ! docker update --restart=no "${WARP_NAME}" >/dev/null 2>&1; then
         log_warn "$(t '.docker.warp.disable.restart_warn')"
+        status=1
     fi
     if [[ "${container_state}" == 'running' ]]; then
         print_warn "$(t '.docker.warp.disable.stop')"
         docker stop "${WARP_NAME}" >/dev/null 2>&1 || return 1
     fi
+    [[ "${status}" -eq 0 ]] || return 1
+    [[ "$(docker inspect --format='{{.State.Status}}:{{.HostConfig.RestartPolicy.Name}}' "${WARP_NAME}" 2>/dev/null)" =~ ^(created|exited):no$ ]] || return 1
     print_info "$(t '.docker.warp.disable.success')"
     return 0
 }
@@ -543,10 +550,11 @@ function _warp_exec_registration_delete() {
 # 返回值: 0-无残留或全部删除成功；1-有删除失败
 # =============================================================================
 function _warp_tx_cleanup_backup_containers() {
-    local status=0 backup_name=''
+    local status=0 backup_name='' state=''
 
     for backup_name in "${WARP_BACKUP_RUNNING}" "${WARP_BACKUP_STOPPED}"; do
-        if docker inspect "${backup_name}" >/dev/null 2>&1; then
+        state="$(_warp_container_state "${backup_name}")" || return 1
+        if [[ "${state}" != missing ]]; then
             docker rm -f "${backup_name}" >/dev/null 2>&1 || status=1
         fi
     done
@@ -583,6 +591,31 @@ function _warp_tx_cleanup_transaction_dir() {
     return 0
 }
 
+# Never restart the old container here. Its bind mount points to WARP_DIR,
+# which now contains the NEW identity. Only the committed transaction's private
+# backup is mounted. Bypass startup.sh so cleanup can never register a device.
+function _warp_retire_previous_registration() {
+    local tx="${WARP_TRANSACTION_DIR}"
+    [[ -f "${tx}/committed" && -f "${tx}/new-registration" &&
+        -d "${tx}/data" && ! -f "${tx}/retired" ]] || return 0
+    [[ ! -L "${tx}" && ! -L "${tx}/data" && ! "${tx}/data" -ef "${WARP_DIR}" ]] || return 1
+    docker run --rm --init --pull=never --no-healthcheck \
+        --mount "type=bind,src=${tx}/data,dst=/var/lib/cloudflare-warp" \
+        --entrypoint /usr/bin/timeout "${WARP_BACKUP_IMAGE}" -k 3 45 /bin/bash -c '
+            warp-svc &
+            daemon=$!
+            for attempt in {1..15}; do
+                kill -0 "$daemon" 2>/dev/null || exit 1
+                if timeout 3 warp-cli --accept-tos registration show >/dev/null 2>&1; then
+                    exec timeout 20 warp-cli --accept-tos registration delete
+                fi
+                sleep 1
+            done
+            exit 1
+        ' >/dev/null 2>&1 || return 1
+    : >"${tx}/retired"
+}
+
 # =============================================================================
 # 函数名称: _warp_finish_transaction_cleanup
 # 功能描述: 事务收尾：强制删除备份容器 → 删除 reset-* 镜像 → 删除事务目录。
@@ -593,6 +626,9 @@ function _warp_tx_cleanup_transaction_dir() {
 # =============================================================================
 function _warp_finish_transaction_cleanup() {
     local status=0
+    if [[ -f "${WARP_TRANSACTION_DIR}/committed" && -f "${WARP_TRANSACTION_DIR}/new-registration" ]]; then
+        _warp_retire_previous_registration || log_warn "$(t '.docker.warp.reset.registration_delete_warn')"
+    fi
 
     _warp_tx_cleanup_backup_containers || status=1
     if [[ "${status}" -eq 0 ]]; then
@@ -645,12 +681,13 @@ function _warp_tx_restore_data() {
 # =============================================================================
 function _warp_recover_pending_transaction() {
     local transaction_dir="${WARP_TRANSACTION_DIR}"
-    local cleanup_status=0 has_pending=0
+    local cleanup_status=0 has_pending=0 running stopped
 
     [[ -e "${transaction_dir}" || -L "${transaction_dir}" ]] && has_pending=1
     if [[ "${has_pending}" -eq 0 ]]; then
-        if docker inspect "${WARP_BACKUP_RUNNING}" >/dev/null 2>&1 ||
-            docker inspect "${WARP_BACKUP_STOPPED}" >/dev/null 2>&1 ||
+        running="$(_warp_container_state "${WARP_BACKUP_RUNNING}")" || return 1
+        stopped="$(_warp_container_state "${WARP_BACKUP_STOPPED}")" || return 1
+        if [[ "${running}" != missing || "${stopped}" != missing ]] ||
             docker image inspect "${WARP_RESET_IMAGE}" >/dev/null 2>&1 ||
             docker image inspect "${WARP_BACKUP_IMAGE}" >/dev/null 2>&1; then
             has_pending=1
@@ -683,10 +720,10 @@ function _warp_recover_pending_transaction() {
 # =============================================================================
 function rollback_warp_reset() {
     local transaction_dir="${WARP_TRANSACTION_DIR}"
-    local backup_container='' restored_container=''
+    local backup_container='' restored_container='' running stopped state
     local restore_status=0 cleanup_status=0 backup_image_exists=0
     local transaction_exists=0 keep_mode=0 new_mode=0
-    local restart_policy='unless-stopped' current_restart_policy='' current_restart_retries=''
+    local restart_policy='' current_restart_policy='' current_restart_retries=''
 
     if [[ -e "${transaction_dir}" && ! -L "${transaction_dir}" ]]; then
         transaction_exists=1
@@ -713,9 +750,12 @@ function rollback_warp_reset() {
         fi
     fi
 
-    if docker inspect "${WARP_BACKUP_RUNNING}" >/dev/null 2>&1; then
+    running="$(_warp_container_state "${WARP_BACKUP_RUNNING}")" || return 1
+    stopped="$(_warp_container_state "${WARP_BACKUP_STOPPED}")" || return 1
+    if [[ "${running}" != missing ]]; then
+        [[ "${stopped}" == missing ]] || return 1
         backup_container="${WARP_BACKUP_RUNNING}"
-    elif docker inspect "${WARP_BACKUP_STOPPED}" >/dev/null 2>&1; then
+    elif [[ "${stopped}" != missing ]]; then
         backup_container="${WARP_BACKUP_STOPPED}"
     fi
 
@@ -727,7 +767,8 @@ function rollback_warp_reset() {
 
     # 1) 删除事务期间新建的候选容器。备份容器存在时它一定是新的；备份不存在时
     #    只在它确实使用 reset-new 镜像时才删，避免误删尚未被替换的旧容器。
-    if docker inspect "${WARP_NAME}" >/dev/null 2>&1; then
+    state="$(_warp_container_state)" || return 1
+    if [[ "${state}" != missing ]]; then
         if [[ -n "${backup_container}" ]] ||
             { [[ -f "${transaction_dir}/candidate-started" || -f "${transaction_dir}/created" ]] &&
                 _warp_container_uses_image "${WARP_NAME}" "${WARP_RESET_IMAGE}"; }; then
@@ -751,8 +792,8 @@ function rollback_warp_reset() {
         ( ( "${new_mode}" -eq 1 && -d "${transaction_dir}/data" ) ||
             -f "${transaction_dir}/data-snapshot" || -f "${transaction_dir}/no-data" ||
             -f "${transaction_dir}/had-data" ) ]]; then
-        if docker inspect "${WARP_NAME}" >/dev/null 2>&1 &&
-            [[ "$(docker inspect --format='{{.State.Running}}' "${WARP_NAME}" 2>/dev/null)" == 'true' ]]; then
+        state="$(_warp_container_state)" || return 1
+        if [[ "${state}" == running || "${restore_status}" -ne 0 ]]; then
             restore_status=1
         else
             _warp_tx_restore_data || restore_status=1
@@ -771,7 +812,7 @@ function rollback_warp_reset() {
         restart_policy="$(cat "${transaction_dir}/restart-policy")"
         [[ "${restart_policy}" =~ ^(no|always|unless-stopped|on-failure(:[0-9]+)?)$ ]] || restore_status=1
     fi
-    if [[ -n "${restored_container}" && "${restore_status}" -eq 0 ]]; then
+    if [[ -n "${restart_policy}" && -n "${restored_container}" && "${restore_status}" -eq 0 ]]; then
         current_restart_policy="$(docker inspect --format='{{.HostConfig.RestartPolicy.Name}}' "${restored_container}" 2>/dev/null)" || restore_status=1
         if [[ "${current_restart_policy}" == 'on-failure' ]]; then
             current_restart_retries="$(docker inspect --format='{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "${restored_container}" 2>/dev/null)" || restore_status=1
@@ -820,8 +861,7 @@ function rollback_warp_reset() {
 # 函数名称: prepare_warp_reset
 # 功能描述: 构建新镜像并以事务方式替换 WARP 容器，stdout 只输出 127.0.0.1。
 #           keep（默认）：保留 WARP_DIR（注册身份不变），只重建镜像/容器；
-#           new：先尽力注销旧注册，再把 WARP_DIR 移入事务目录并新建空目录（700），
-#           容器启动后重新注册。
+#           new：保留完整旧身份，在新目录重新注册。仅在提交后尝试注销旧身份。
 #           成功返回前把 latest 指向新镜像，保证 handler 在 prepare→commit 之间
 #           重建配置时 --obtain-container-ip 的镜像一致性门禁可通过。
 #           失败由 EXIT/HUP/INT/TERM trap 自动回滚，可中断、可重试。
@@ -861,7 +901,7 @@ function prepare_warp_reset() (
 
     txn_begin finish_warp_reset_preparation
 
-    container_state="$(_warp_container_state)"
+    container_state="$(_warp_container_state)" || return 1
 
     # 备份旧镜像 tag：优先用容器实际使用的镜像 ID，其次用 latest。
     if [[ "${container_state}" != 'missing' ]]; then
@@ -910,11 +950,8 @@ function prepare_warp_reset() (
         *) return 1 ;;
         esac
         printf '%s\n' "${restart_policy}" >"${WARP_TRANSACTION_DIR}/restart-policy" || return 1
-        # new 模式先尽力注销旧设备；容器不在运行态时无法注销，同样只 warn。
-        if [[ "${mode}" == 'new' ]]; then
-            _warp_exec_registration_delete "${WARP_NAME}" ||
-                log_warn "$(t '.docker.warp.reset.registration_delete_warn')"
-        fi
+        # Registration deletion is irreversible. Keep the old identity intact
+        # through preparation, endpoint checks and the Xray configuration commit.
         if [[ "${container_state}" == 'running' ]]; then
             : >"${WARP_TRANSACTION_DIR}/backup-running" || return 1
             backup_container="${WARP_BACKUP_RUNNING}"
@@ -1009,13 +1046,21 @@ function commit_warp_reset() {
     [[ -d "${transaction_dir}" && ! -L "${transaction_dir}" &&
         ( -f "${transaction_dir}/created" || -f "${transaction_dir}/swapped" ) ]] || return 1
     docker inspect "${WARP_NAME}" >/dev/null 2>&1 || return 1
-    container_state="$(_warp_container_state)"
-    [[ "${container_state}" == 'running' ]] || return 1
-    # 给短暂断连一点恢复窗口（旧实现固定 30s），仍不健康则失败交给上层回滚。
-    wait_for_warp "${WARP_NAME}" 30 >/dev/null 2>&1 || return 1
+    container_state="$(_warp_container_state)" || return 1
+    if [[ "${1:-1}" == 0 ]]; then
+        # The handler requested a disabled replacement. Both parts must be
+        # verified while rollback still has the previous container and data.
+        [[ "${container_state}" == stopped ]] || return 1
+        [[ "$(docker inspect --format='{{.HostConfig.RestartPolicy.Name}}' "${WARP_NAME}")" == no ]] || return 1
+    else
+        [[ "${container_state}" == running ]] || return 1
+        wait_for_warp "${WARP_NAME}" 30 >/dev/null 2>&1 || return 1
+    fi
     docker image inspect "${WARP_RESET_IMAGE}" >/dev/null 2>&1 || return 1
     docker tag "${WARP_RESET_IMAGE}" "${WARP_IMAGE}" >/dev/null 2>&1 || return 1
     : >"${transaction_dir}/committed" || return 1
+    # Let handler.sh disarm its rollback traps before post-commit cleanup.
+    [[ "${2:-}" != defer ]] || return 0
 
     _warp_finish_transaction_cleanup || cleanup_status=1
     if [[ "${cleanup_status}" -ne 0 ]]; then
@@ -1467,7 +1512,10 @@ function _warp_status() {
         printf 'docker_unavailable\n'
         return 0
     fi
-    container_state="$(_warp_container_state)"
+    if ! container_state="$(_warp_container_state)"; then
+        printf 'docker_unavailable\n'
+        return 0
+    fi
     case "${container_state}" in
     missing) printf 'missing\n' ;;
     running)
@@ -1510,7 +1558,7 @@ function repair_warp() {
 
     docker_ready || return 1
     _warp_recover_pending_transaction || return 1
-    container_state="$(_warp_container_state)"
+    container_state="$(_warp_container_state)" || return 1
     [[ "${container_state}" != 'missing' ]] || return 1
 
     if ! _warp_container_has_expected_runtime; then
@@ -1520,7 +1568,7 @@ function repair_warp() {
             _warp_migrate_container "${WARP_REPAIR_TIMEOUT:-120}" >/dev/null
             return $?
         fi
-        container_state="$(_warp_container_state)"
+        container_state="$(_warp_container_state)" || return 1
     fi
 
     docker update --restart=unless-stopped "${WARP_NAME}" >/dev/null 2>&1 || return 1
@@ -1691,10 +1739,18 @@ function main() {
     --obtain-container-ip) obtain_container_ip "${2:-}" ;; # 获取可连接的 WARP 宿主端点
     --warp-status) _warp_status ;;                     # 输出 WARP 状态 token
     --warp-health) warp_health ;;                      # WARP 健康检查
+    --wait-restored-warp)
+        wait_for_warp "${WARP_NAME}" "${WARP_REPAIR_TIMEOUT:-120}" >/dev/null && warp_health
+        ;;
     --repair-warp) repair_warp ;;                      # 修复 WARP 容器
     --purge-warp) purge_warp ;;                        # 清理 WARP 容器/镜像/数据
     --prepare-reset-warp) prepare_warp_reset "${2:-keep}" ;; # 构建并暂存新的 WARP 容器
-    --commit-reset-warp) commit_warp_reset ;;          # 提交 WARP 重建事务
+    --commit-reset-warp) commit_warp_reset "${2:-1}" "${3:-}" ;;
+    --finish-reset-warp)
+        [[ -d "${WARP_TRANSACTION_DIR}" && ! -L "${WARP_TRANSACTION_DIR}" &&
+            -f "${WARP_TRANSACTION_DIR}/committed" ]] || return 1
+        _warp_finish_transaction_cleanup
+        ;;
     --rollback-reset-warp) rollback_warp_reset ;;      # 回滚 WARP 重建事务
     --clean-container-logs) clean_container_logs "${2:-}" ;; # 清空容器日志文件
     --install-cloudreve-v3) install_cloudreve_v3 ;;         # 安装 Cloudreve v3

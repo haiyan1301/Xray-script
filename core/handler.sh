@@ -36,6 +36,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 # 引入公共库
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 source "${PROJECT_ROOT}/lib/relay.sh"
 source "${PROJECT_ROOT}/lib/relay-menu.sh"
 source "${PROJECT_ROOT}/lib/runtime-guard.sh"
@@ -88,6 +89,21 @@ function reset_config_data() {
 
 function get_cdn_backend() {
     normalize_cdn_backend "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnBackend // ""')"
+}
+
+function validate_cdn_split_mode() {
+    if [[ -n "$1" && "${2,,}" == 'stream-one' ]]; then
+        log_error "$(t ".${CUR_FILE}.cdn_split.mode_invalid")" >&2
+        return 1
+    fi
+}
+
+function validate_sni_domains() {
+    local origin="$1" cdn="$2"
+    if [[ -n "${origin}" && "${origin,,}" == "${cdn,,}" ]]; then
+        log_error "$(t ".${CUR_FILE}.cdn_split.sni_duplicate")" >&2
+        return 1
+    fi
 }
 
 function validate_cdn_split_domains() {
@@ -193,51 +209,23 @@ function get_xray_runtime_cert_dir() {
 
 function handler_recover_runtime_services() {
     local restore_status=0
-    local runtime_reload_safe=1
-    local xray_ready=0
-
+    if systemctl -q is-active xray && ! systemctl -q stop xray; then
+        return 1
+    fi
     if current_protocol_uses_nginx; then
-        # The process may still have the failed direct config loaded in memory;
-        # stop it before Nginx attempts to reclaim TCP/443.
-        if systemctl -q is-active xray && ! systemctl -q stop xray; then
-            restore_status=1
-        fi
-        # Container failures must be reported, but cannot prevent the core
-        # Nginx/Xray recovery attempts that follow.
         handler_restore_configured_web_backend || restore_status=1
-        handler_nginx_start || restore_status=1
-    else
-        # Restore the service ownership described by the script snapshot, even
-        # for UDP/443 or non-443 protocols that do not conflict with Nginx.
-        # This prevents a failed CDN/SNI transition from leaving Nginx enabled.
-        # Attempt the listener handoff first; cleanup failures are accumulated
-        # so the restored Xray runtime is still reloaded below.
+        # A running master may still serve the failed candidate. Validate the
+        # restored includes and explicitly reload before declaring recovery.
+        handler_nginx_start recover || restore_status=1
+    elif [[ "${1:-}" == from-nginx ]] && nginx_layout_matches owned; then
         handler_nginx_stop || restore_status=1
         handler_cloudreve_v3 'stop' || restore_status=1
         handler_cloudreve_v4 'stop' || restore_status=1
     fi
-
-    # Reload the restored file even when Xray was still active. handler_start
-    # alone would otherwise leave the failed replacement loaded in memory.
-    if systemctl -q is-active xray && ! systemctl -q stop xray; then
-        restore_status=1
-        runtime_reload_safe=0
-    fi
-    # A transient first stop failure can make the earlier Nginx start collide
-    # with Xray's failed direct listener. Once Xray is safely stopped, retry
-    # the restored Nginx service before loading the socket-based Xray config.
-    if current_protocol_uses_nginx &&
-        [[ "${runtime_reload_safe}" -eq 1 ]] &&
-        ! systemctl -q is-active nginx; then
-        handler_nginx_start || restore_status=1
-    fi
     if handler_start; then
-        [[ "${runtime_reload_safe}" -eq 1 ]] && xray_ready=1
+        handler_restore_certificate_renewal_hooks || restore_status=1
     else
         restore_status=1
-    fi
-    if [[ "${xray_ready}" -eq 1 ]]; then
-        handler_restore_certificate_renewal_hooks || restore_status=1
     fi
     return "${restore_status}"
 }
@@ -601,11 +589,39 @@ function normalize_and_validate_xray_state() {
     fi
 }
 
+# A confirmed uninstall must restore typed defaults. Recursive zeroing leaves
+# an invalid routing snapshot, empty relay mode, zero ports and empty nodes.
+function purged_xray_state() {
+    jq -e --slurpfile defaults "${PROJECT_ROOT}/config.json" '
+        if ($defaults | length) == 1 and ($defaults[0].xray | type) == "object" and
+           $defaults[0].xray.version == "" and $defaults[0].xray.relay.mode == "off" and
+           $defaults[0].xray.runtimeRoutingSnapshot == null then
+            .xray = $defaults[0].xray
+        else error("Missing default Xray state") end
+    ' <<<"${SCRIPT_CONFIG}"
+}
+
+function migrate_legacy_xray_purge() {
+    # Only accept the exact old purge shape, with no surviving runtime or
+    # binary. Never turn a lost runtime with a real snapshot into a fresh install.
+    [[ ! -e "${XRAY_BIN_PATH}" && ! -L "${XRAY_BIN_PATH}" &&
+        ! -e "${XRAY_CONFIG_PATH}" && ! -L "${XRAY_CONFIG_PATH}" ]] || return 0
+    if jq -e '.xray |
+        .tag == "" and .version == "" and .port == 0 and
+        .runtimeRoutingSnapshot == {version:0,sha256:""} and
+        .relay.mode == "" and .relay.active == "" and
+        all(.. | scalars; . == "" or . == 0 or . == false)
+    ' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        SCRIPT_CONFIG="$(purged_xray_state)" || return 1
+    fi
+}
+
 # Compare only deterministic generations of trusted script state. The legacy
 # flag reproduces sniffing before routeOnly preservation was introduced.
 function runtime_guard_expected_runtime() (
     SCRIPT_CONFIG="$1"
     _XRAY_LEGACY_SNIFFING="${2:-0}"
+    _XRAY_LEGACY_RULE_ORDER="${3:-0}"
     _XRAY_GENERATE_ONLY=1
     _XRAY_RUNTIME_GUARD_DRY_RUN=1
     # Never infer expected WARP addresses from the runtime being audited.
@@ -630,18 +646,19 @@ function runtime_guard_preflight() {
             runtime_guard_error 'cannot reconstruct the legacy routing baseline / 无法重建旧版路由基准'
             return 1
         }
-        # Older clean runtimes used destination-replacing sniffing. Accept an
-        # exact generation of that previous behavior as a migration baseline,
-        # then the real candidate upgrades sniffing to routeOnly. No arbitrary
-        # runtime value is copied into either expected generation.
-        local actual_snapshot='' expected_snapshot='' legacy_expected=''
+        # Allow only exact older generator outputs. Never import rules from
+        # the live file. Both sniffing variants predate block-first ordering.
+        local actual_snapshot='' expected_snapshot='' legacy_expected='' variant
         actual_snapshot="$(runtime_routing_snapshot "$(cat -- "${XRAY_CONFIG_PATH}")")" || actual_snapshot=''
         expected_snapshot="$(runtime_routing_snapshot "${expected}")" || return 1
         if [[ -n "${actual_snapshot}" && "${actual_snapshot}" != "${expected_snapshot}" ]]; then
-            legacy_expected="$(runtime_guard_expected_runtime "${old_state}" 1)" || return 1
-            if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
-                expected="${legacy_expected}"
-            fi
+            for variant in 0 1; do
+                legacy_expected="$(runtime_guard_expected_runtime "${old_state}" "${variant}" 1)" || return 1
+                if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
+                    expected="${legacy_expected}"
+                    break
+                fi
+            done
         fi
     fi
     runtime_guard_begin "${SCRIPT_CONFIG}" "${expected}"
@@ -653,9 +670,16 @@ function apply_xray_state_transaction() {
     local candidate_script_config new_firewall_rules rule rollback_script_config
     local failed_firewall_rules='[]'
     runtime_guard_preflight || return 1
+    local -a restart_args=()
+    local active=0 enabled=0
+    if [[ "${3:-}" == refresh ]]; then
+        systemctl -q is-active xray && active=1
+        systemctl -q is-enabled xray && enabled=1
+        restart_args=(refresh "${active}" "${enabled}")
+    fi
     local _XRAY_TRANSACTION_ACTIVE=1 _XRAY_TRANSACTION_COMMITTED=0
 
-    if handler_xray_config 1 && handler_restart; then
+    if handler_xray_config 1 && handler_restart "${restart_args[@]}"; then
         return 0
     fi
 
@@ -692,7 +716,7 @@ function apply_xray_state_transaction() {
     SCRIPT_CONFIG="${rollback_script_config}"
     XRAY_CONFIG="${previous_xray_config}"
     if ! commit_xray_and_script_config "${previous_xray_config}" "${rollback_script_config}" ||
-        ! handler_restart; then
+        ! handler_restart "${restart_args[@]}"; then
         echo 'Xray state rollback failed.' >&2
     fi
     return 1
@@ -969,26 +993,64 @@ function field_hook_dns() { exec_check_dns "${FIELD_VALUE}"; }
 function field_hook_default_Y() { FIELD_VALUE="${FIELD_VALUE:-Y}"; }
 function field_hook_default_N() { FIELD_VALUE="${FIELD_VALUE:-N}"; }
 
+# The container publishes TCP only. A UDP-only node may share its number.
+function validate_warp_port_choice() {
+    local port="$1" tag="${2:-}"
+    [[ "${port}" == 40001 ]] || return 0
+    [[ -n "${tag}" ]] || tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    if [[ "${tag,,}" != 'mkcp' && "${tag,,}" != 'hy2' ]] &&
+        jq -e '(.xray.warp | tonumber?) == 1' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        log_error "$(t ".${CUR_FILE}.warp.port_conflict")" >&2
+        return 1
+    fi
+}
+
+# Check actual listeners in both directions, including multi, LAN and reverse
+# inbounds. The WARP outbound itself is a client, not a competing listener.
+function validate_warp_listeners() {
+    if ! jq -e '(.inbounds | type) == "array" and
+        all(.inbounds[];
+            (.port | tostring) != "40001" or
+            ((.streamSettings.network // "raw") | IN("kcp", "hysteria", "hysteria2")) or
+            (.settings.network // "") == "udp" or
+            ((.listen // "0.0.0.0") | IN("0.0.0.0", "::", "[::]", "localhost", "127.0.0.1", "") | not)
+        )' <<<"$1" >/dev/null; then
+        log_error "$(t ".${CUR_FILE}.warp.port_conflict")" >&2
+        return 1
+    fi
+}
+
 function field_hook_port() {
     exec_check '--port' "${FIELD_VALUE}" || return 1
     [[ -n "${FIELD_VALUE}" ]] && FIELD_VALUE="$((10#${FIELD_VALUE}))"
+    validate_warp_port_choice "${FIELD_VALUE}" "${CONFIG_DATA[tag]:-}"
 }
 
 function field_hook_reverse_port() {
     FIELD_VALUE="${FIELD_VALUE:-8443}"
     exec_check '--port' "${FIELD_VALUE}" || return 1
     FIELD_VALUE="$((10#${FIELD_VALUE}))"
+    validate_warp_port_choice "${FIELD_VALUE}" reverse
 }
 
 function field_hook_xhttp_mode() {
     FIELD_VALUE="${FIELD_VALUE:-auto}"
     exec_check '--xhttp-mode' "${FIELD_VALUE}" || return 1
     FIELD_VALUE="${FIELD_VALUE,,}"
+    validate_cdn_split_mode "${CONFIG_DATA[cdn-down]:-}" "${FIELD_VALUE}"
 }
 
 function field_hook_domain() {
     # Reality/SNI 域名仍需解析到当前服务器
     exec_check_dns "${FIELD_VALUE}" || return 1
+    local tag="${CONFIG_DATA[tag]:-}" cdn="${CONFIG_DATA[cdn]:-}"
+    if [[ -z "${tag}" ]]; then
+        tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+        cdn="$(jq -r '.nginx.cdn // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
+    if [[ "${tag,,}" == sni ]]; then
+        validate_sni_domains "${FIELD_VALUE}" "${cdn}" || return 1
+    fi
     CONFIG_DATA['target']="${FIELD_VALUE}"
 }
 
@@ -1000,7 +1062,13 @@ function field_hook_cdn() {
     if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
         # CDN 域名应解析到 CDN 节点，仅校验格式以避免暴露源站 IP
         exec_check '--domain-format' "${FIELD_VALUE}" || return 1
-        if [[ -z "${CONFIG_DATA['tag']+set}" ]]; then
+        if [[ "${config_tag,,}" == sni ]]; then
+            local origin="${CONFIG_DATA[domain]:-}"
+            if [[ -z "${CONFIG_DATA[tag]:-}" ]]; then
+                origin="$(jq -r '.nginx.domain // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+            fi
+            validate_sni_domains "${origin}" "${FIELD_VALUE}" || return 1
+        elif [[ -z "${CONFIG_DATA['tag']+set}" ]]; then
             configured_down="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
             if [[ -n "${configured_down}" && "${FIELD_VALUE,,}" == "${configured_down,,}" ]]; then
                 log_tip "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
@@ -1018,6 +1086,9 @@ function field_hook_cdn_down() {
     # 下行 CDN 可留空；非空时仅校验格式，避免要求 CDN 域名直解析到源站。
     [[ -n "${FIELD_VALUE}" ]] || return 0
     exec_check '--domain-format' "${FIELD_VALUE}" || return 1
+    if [[ -z "${CONFIG_DATA[tag]:-}" ]]; then
+        validate_cdn_split_mode "${FIELD_VALUE}" "$(jq -r '.xray.xhttpMode // "auto"' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
     uplink_domain="${CONFIG_DATA['cdn']:-}"
     [[ -n "${uplink_domain}" ]] || uplink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
     if [[ "${FIELD_VALUE,,}" == "${uplink_domain,,}" ]]; then
@@ -1056,6 +1127,10 @@ function field_hook_path() {
         exec_check '--path' "${FIELD_VALUE}" || return 1
     fi
     FIELD_VALUE="$(normalize_xhttp_path "${FIELD_VALUE}")"
+    if [[ "${config_tag,,}" == sni ]] && ! validate_nginx_xhttp_path "${FIELD_VALUE}"; then
+        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
+        return 1
+    fi
 }
 
 # =============================================================================
@@ -1175,7 +1250,8 @@ function generate_unique_multi_port() {
         fi
     fi
 
-    while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}"; do
+    while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}" ||
+        ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null; do
         attempts=$((attempts + 1))
         if ((attempts >= 128)); then
             log_error 'Unable to generate an unused Xray port.' >&2
@@ -1761,7 +1837,7 @@ function handler_routing() {
         )
     ')" || return 1
 
-    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"
+    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh
 }
 
 # =============================================================================
@@ -1811,6 +1887,11 @@ function handler_set_cdn_backend() {
         ;;
     esac
 
+    if [[ "${requested_backend}" == nginx ]] &&
+        ! validate_nginx_xhttp_path "$(normalize_xhttp_path "$(jq -r '.xray.path // ""' <<<"${SCRIPT_CONFIG}")")"; then
+        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
+        return 1
+    fi
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
         --arg backend "${requested_backend}" '
         .xray.cdnBackend = $backend |
@@ -1832,6 +1913,12 @@ function handler_set_cdn_backend() {
 # 返回值: 无 (直接修改 SCRIPT_CONFIG 全局变量和 SCRIPT_CONFIG_PATH 文件)
 # =============================================================================
 function handler_script_config() {
+    local requested_tag="${1:-${CONFIG_DATA[tag]:-}}"
+    if [[ "${requested_tag,,}" == cdn ]]; then
+        validate_cdn_split_mode "${CONFIG_DATA[cdn-down]:-}" "${CONFIG_DATA[xhttp-mode]:-auto}" || return 1
+    elif [[ "${requested_tag,,}" == sni ]]; then
+        validate_sni_domains "${CONFIG_DATA[domain]:-${CONFIG_DATA[target]:-}}" "${CONFIG_DATA[cdn]:-}" || return 1
+    fi
     # 打印绿色的配置更新提示
     log_config "$(t ".${CUR_FILE}.script.config_update")" >&2
     # 重置脚本配置 (默认重置 xray 部分)
@@ -1995,14 +2082,22 @@ function handler_script_config() {
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg uuid "${FALLBACK_UUID}" '.xray.fallback = $uuid')"
         # 为 SNI 更新 CA 邮箱、域名和 CDN
         [[ -n "${CA_EMAIL}" ]] && SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg domain "${NGINX_DOMAIN}" '.nginx.domain = $domain')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cdn "${CDN_DOMAIN}" '.nginx.cdn = $cdn')"
+        # A previous split CDN's downlink can become either SNI hostname.
+        # The installation journal already saved the previous roles.
+        SCRIPT_CONFIG="$(jq --arg domain "${NGINX_DOMAIN}" --arg cdn "${CDN_DOMAIN}" '
+            .nginx.domain = $domain | .nginx.cdn = $cdn | .nginx.cdnDown = "" |
+            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
+            .xray.cdnDownCertHostname = "" | .xray.cdnDownCertSource = "" |
+            .xray.cdnDownCertFullchain = "" | .xray.cdnDownCertPrivkey = ""
+        ' <<<"${SCRIPT_CONFIG}")" || return 1
         ;;
     cdn)
         [[ -n "${CA_EMAIL}" ]] && SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
             --arg cdn "${CDN_DOMAIN}" \
             --arg cdnDown "${CDN_DOWN_DOMAIN}" '
+            .nginx.domain = "" |
+            .nginx.certificates.domain = {hostname:"",source:"",fullchain:"",privkey:""} |
             .nginx.cdn = $cdn |
             .nginx.cdnDown = $cdnDown |
             .nginx.certificates //= {} |
@@ -2534,6 +2629,9 @@ function handler_multi_xray_config() {
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
+    if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
+        validate_warp_listeners "${XRAY_CONFIG}" || return 1
+    fi
 
     # 持久化过滤前的用户规则：WARP 未开启时运行时被过滤的 warp 规则必须保留，
     # 模板和功能派生规则在每次构建时重建。
@@ -2621,7 +2719,8 @@ function handler_xray_config() {
     fi
     if protocol_uses_xhttp "${CONFIG_TAG}"; then
         XHTTP_PATH="$(normalize_xhttp_path "${XHTTP_PATH}")"
-        if [[ -z "${XHTTP_PATH}" ]] || ! validate_xhttp_path "${XHTTP_PATH}"; then
+        if [[ -z "${XHTTP_PATH}" ]] || ! validate_xhttp_path "${XHTTP_PATH}" ||
+            { protocol_uses_nginx "${CONFIG_TAG}" "${CDN_BACKEND}" && ! validate_nginx_xhttp_path "${XHTTP_PATH}"; }; then
             log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
             return 1
         fi
@@ -2855,6 +2954,9 @@ function handler_xray_config() {
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
+    if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
+        validate_warp_listeners "${XRAY_CONFIG}" || return 1
+    fi
 
     # 持久化过滤前的用户规则：WARP 未开启时运行时被过滤的 warp 规则必须保留，
     # 模板和功能派生规则在每次构建时重建。
@@ -3312,7 +3414,8 @@ function reload_certificate_consumer() {
         ;;
     nginx)
         if systemctl -q is-active nginx; then
-            nginx -t >/dev/null 2>&1 && systemctl -q reload nginx
+            require_managed_nginx && /usr/sbin/nginx -t -c "${NGINX_CONFIG_DIR}/nginx.conf" &&
+                systemctl -q reload nginx
         fi
         ;;
     *) return 1 ;;
@@ -3845,7 +3948,7 @@ function run_with_nginx_temporarily_stopped() (
     # The subshell keeps this EXIT trap isolated from callers. It also restores
     # Nginx when acme.sh is interrupted instead of only covering normal returns.
     trap 'restore_temporary_nginx_state >/dev/null 2>&1 || true' EXIT
-    if systemctl -q is-active nginx; then
+    if systemctl -q is-active nginx && nginx_layout_matches runtime; then
         nginx_was_active=1
         systemctl -q stop nginx || return 90
     fi
@@ -4279,62 +4382,13 @@ function handler_change_cdn_down_direct() {
 }
 
 function handler_change_cdn_down_nginx() {
-    local old_config="${SCRIPT_CONFIG}"
-    local old_domain new_domain transaction_dir='' runtime_snapshot=''
-    local operation_status=0
-
-    old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
+    local old_domain
+    old_domain="$(jq -r '.nginx.cdnDown // ""' <<<"${SCRIPT_CONFIG}")" || return 1
     exec_read 'cdn-down' || return 1
-    new_domain="${CONFIG_DATA['cdn-down']:-}"
-    [[ "${new_domain}" != "${old_domain}" ]] || return 0
-    transaction_dir="$(create_change_domain_transaction "${old_domain}" "${new_domain}")" || return 1
-    if [[ -L "${XRAY_CONFIG_PATH}" || ( -e "${XRAY_CONFIG_PATH}" && ! -f "${XRAY_CONFIG_PATH}" ) ]]; then
-        cleanup_change_domain_transaction "${transaction_dir}" || true
-        return 1
-    elif [[ -f "${XRAY_CONFIG_PATH}" ]]; then
-        runtime_snapshot="$(mktemp "${XRAY_CONFIG_PATH}.cdn-down.XXXXXX")" || {
-            cleanup_change_domain_transaction "${transaction_dir}" || true
-            return 1
-        }
-        cp -p -- "${XRAY_CONFIG_PATH}" "${runtime_snapshot}" || {
-            rm -f -- "${runtime_snapshot}"
-            cleanup_change_domain_transaction "${transaction_dir}" || true
-            return 1
-        }
-    fi
-
-    # Defer deletion of the old renewal target until Xray has accepted the
-    # updated runtime; the outer transaction can then restore it intact.
-    handler_change_domain 'cdnDown' 'n' 'y' || operation_status=1
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_web "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.web // "normal"')" 'n' || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_xray_config 1 || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_restart || operation_status=1
-    fi
-    if [[ "${operation_status}" -ne 0 ]]; then
-        SCRIPT_CONFIG="${old_config}"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || true
-        if [[ -n "${runtime_snapshot}" ]]; then
-            cp -p -- "${runtime_snapshot}" "${XRAY_CONFIG_PATH}" || true
-        else
-            rm -f -- "${XRAY_CONFIG_PATH}" || true
-        fi
-        rollback_change_domain_transaction "${transaction_dir}" 'y' || true
-        handler_restore_certificate_renewal_hooks >/dev/null 2>&1 || true
-        handler_restart >/dev/null 2>&1 || true
-        [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
+    [[ "${CONFIG_DATA[cdn-down]:-}" != "${old_domain}" ]] || return 0
+    if ! handler_change_domain cdnDown n y apply; then
         log_error "$(t ".${CUR_FILE}.cdn_split.config_fail")" >&2
         return 1
-    fi
-    cleanup_change_domain_transaction "${transaction_dir}" || return 1
-    [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
-    if [[ -n "${old_domain}" && "${old_domain}" != "${new_domain}" ]] &&
-        acme_manages_certificate "${old_domain}"; then
-        cleanup_acme_certificate_if_unused "${old_domain}" 'y' || true
     fi
     log_info "$(t ".${CUR_FILE}.cdn_split.updated")" >&2
 }
@@ -4354,10 +4408,21 @@ function handler_cleanup_stale_cdn_down() {
     nginx_cert_dir="${NGINX_CONFIG_DIR}/certs/${stale_domain}"
     direct_acme_dir="$(get_cdn_direct_cert_dir "${stale_domain}" '1')" || return 1
     direct_custom_dir="$(get_cdn_direct_cert_dir "${stale_domain}" '2')" || return 1
-    if [[ "${cleanup_mode}" != 'renew-only' ]]; then
-        rm -f -- \
-            "${NGINX_CONFIG_DIR}/sites-available/${stale_domain}.conf" \
-            "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
+    if [[ "${cleanup_mode}" == 'renew-only' ]]; then
+        if acme_manages_certificate "${stale_domain}"; then
+            cleanup_acme_certificate_if_unused "${stale_domain}" 'n' || return 1
+        fi
+        return 0
+    fi
+    if [[ -e "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" ||
+        -L "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" ]]; then
+        nginx_site_is_managed "${stale_domain}" || return 1
+        rm -f -- "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
+    fi
+    local old_site="${NGINX_CONFIG_DIR}/sites-available/${stale_domain}.conf"
+    if [[ -e "${old_site}" || -L "${old_site}" ]]; then
+        [[ -f "${old_site}" && ! -L "${old_site}" ]] && nginx_site_has_marker "${old_site}" || return 1
+        rm -f -- "${old_site}" || return 1
     fi
     if acme_manages_certificate "${stale_domain}"; then
         cleanup_acme_certificate_if_unused \
@@ -4634,6 +4699,7 @@ function handler_prepare_protocol_services() {
         return 0
     fi
 
+    require_managed_nginx || return 1
     if xray_runtime_owns_tcp_443 && systemctl -q is-active xray; then
         if ! systemctl -q stop xray; then
             log_error "$(t ".${CUR_FILE}.cdn_direct.release_port_fail")" >&2
@@ -4650,8 +4716,8 @@ function handler_prepare_protocol_services() {
     cdn)
         # 从 SNI 切换到纯 CDN 时，旧直连站点不能继续被 Nginx 加载。
         local stale_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.domain // ""')"
-        if [[ -n "${stale_domain}" ]]; then
-            rm -f "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf"
+        if [[ -n "${stale_domain}" ]] && nginx_site_is_managed "${stale_domain}"; then
+            rm -f -- "${NGINX_CONFIG_DIR}/sites-enabled/${stale_domain}.conf" || return 1
         fi
         handler_change_domain 'cdn' 'n' 'n' || return 1
         local cdn_down_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
@@ -5166,7 +5232,7 @@ function handler_purge() {
     handler_legacy_firewall_sweep ||
         log_warn "$(t ".${CUR_FILE}.purge.legacy_sweep_failed")" >&2
 
-    updated_config="$(reset_json_fields "${SCRIPT_CONFIG}" 'xray')" || return 1
+    updated_config="$(purged_xray_state)" || return 1
     staged_config="$(mktemp "${SCRIPT_CONFIG_PATH}.purge.XXXXXX")" || return 1
     if ! write_config "${updated_config}" "${staged_config}"; then
         rm -f -- "${staged_config}"
@@ -5300,6 +5366,24 @@ function restore_nginx_service_state() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_restart() {
+    # 路由和 WARP 只影响 Xray。保留开机策略，原来停机时仅验证和写入配置。
+    if [[ "${1:-}" == refresh ]]; then
+        if [[ "$2" == 1 ]]; then
+            systemctl reset-failed xray 2>/dev/null || true
+            if ! systemctl -q restart xray || ! systemctl -q is-active xray; then
+                report_xray_service_failure restart
+                return 1
+            fi
+        elif systemctl -q is-active xray; then
+            systemctl -q stop xray || return 1
+        fi
+        if [[ "$3" == 1 ]]; then
+            systemctl -q is-enabled xray || systemctl -q enable xray || return 1
+        elif systemctl -q is-enabled xray; then
+            systemctl -q disable xray || return 1
+        fi
+        return 0
+    fi
     local finalize_non_nginx=0
     local nginx_was_active=0 nginx_was_enabled=0
     # Remove a script-owned short-lived IP renewal job before changing any
@@ -5310,7 +5394,7 @@ function handler_restart() {
         log_error "$(t ".${CUR_FILE}.hy2_cert.cron_fail")" >&2
         return 1
     fi
-    if ! current_protocol_uses_nginx; then
+    if [[ "${1:-}" == from-nginx ]] && ! current_protocol_uses_nginx && nginx_layout_matches owned; then
         # Certificate and runtime JSON validation have completed by this point.
         # Only now hand any conflicting listener from the old Nginx stack to
         # Xray. Cloudreve remains available until Xray is confirmed healthy.
@@ -5323,6 +5407,7 @@ function handler_restart() {
         fi
         finalize_non_nginx=1
     elif current_protocol_uses_nginx; then
+        require_managed_nginx || return 1
         handler_sync_nginx_xhttp_path || return 1
         if [[ "${NGINX_CONFIG_CHANGED}" -eq 1 ]] ||
             ! systemctl -q is-active nginx ||
@@ -5458,6 +5543,8 @@ function obtain_warp_endpoint() {
     local warp_host=''
 
     if ! exec_docker '--warp-health'; then
+        # 自动修复会尝试回收未提交事务，不能对正在验证的候选容器执行。
+        [[ "${_WARP_RESET_ACTIVE:-0}" == 0 ]] || return 1
         if cmd_exists 'docker'; then
             # best effort：迁移失败时由下面的 --obtain-container-ip 给出最终结论。
             exec_docker '--repair-warp' || true
@@ -5517,7 +5604,7 @@ function handler_warp() {
         # 关闭：用户的分流意图与当前生效状态分离——只改状态位，.rules 原样保留；
         # 生成侧在 WARP 关闭时过滤运行时 warp 规则，重新开启后规则继续生效。
         SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq '.xray.warp = 0')" || return 1
-        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
             log_error "$(t ".${CUR_FILE}.warp.disable_config_fail")" >&2
             return 1
         fi
@@ -5527,13 +5614,15 @@ function handler_warp() {
                 return 1
             fi
         else
-            # 没有 Docker 时容器状态无从判定；配置层已关闭，只告警不失败。
+            # 配置已关闭，但无法确认容器和重启策略，向调用方返回失败。
             log_warn "$(t ".${CUR_FILE}.warp.disable_no_docker")" >&2
+            return 1
         fi
         log_config "$(t ".${CUR_FILE}.warp.disabled_keep_rules")" >&2
         return 0
     fi
 
+    validate_warp_listeners "${previous_xray_config}" || return 1
     # 开启分支：只有这里才安装/启动 Docker 与构建镜像。
     handler_docker || return 1
     if ! exec_docker '--build-warp'; then
@@ -5543,10 +5632,11 @@ function handler_warp() {
     fi
     # 记录本次调用前容器是否已在运行：配置事务失败时只清理「本次新开启」的容器，
     # 不误停原本就在运行的容器（例如 config bit 漂移的场景）。
-    if docker inspect xray-script-warp >/dev/null 2>&1 &&
-        [[ "$(docker inspect --format='{{.State.Running}}' xray-script-warp 2>/dev/null)" == 'true' ]]; then
-        container_was_running=1
-    fi
+    case "$(exec_docker '--warp-status')" in
+    enabled | unhealthy) container_was_running=1 ;;
+    missing | stopped) ;;
+    *) log_error "$(t ".${CUR_FILE}.docker_unavailable")" >&2; return 1 ;;
+    esac
     if ! container_ip="$(exec_docker '--enable-warp')" || [[ -z "${container_ip}" ]]; then
         # docker 层按契约保留容器便于重试，这里只输出结论与修复提示。
         log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
@@ -5558,7 +5648,7 @@ function handler_warp() {
         log_error "$(t ".${CUR_FILE}.warp.enable_fail")" >&2
         return 1
     }
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         SCRIPT_CONFIG="${previous_script_config}"
         if [[ "${container_was_running}" -eq 0 ]]; then
             exec_docker '--disable-warp' >/dev/null 2>&1 || true
@@ -5583,6 +5673,8 @@ function handler_warp() {
 declare _WARP_RESET_ACTIVE=0
 declare _WARP_RESET_COMMITTED=0
 declare _WARP_RESET_XRAY_WAS_ACTIVE=1
+declare _WARP_RESET_XRAY_WAS_ENABLED=0
+declare _WARP_RESET_APPLY_STARTED=0
 declare _WARP_RESET_PREVIOUS_SCRIPT_CONFIG=''
 declare _WARP_RESET_PREVIOUS_XRAY_CONFIG=''
 
@@ -5597,61 +5689,48 @@ function _warp_reset_disarm_traps() {
     _WARP_RESET_ACTIVE=0
     _WARP_RESET_COMMITTED=0
     _WARP_RESET_XRAY_WAS_ACTIVE=1
+    _WARP_RESET_XRAY_WAS_ENABLED=0
+    _WARP_RESET_APPLY_STARTED=0
     _WARP_RESET_PREVIOUS_SCRIPT_CONFIG=''
     _WARP_RESET_PREVIOUS_XRAY_CONFIG=''
 }
 
 # =============================================================================
-# 函数名称: _warp_reset_rollback
-# 功能描述: 取消未完成的 WARP 重置事务并恢复重置前的落盘状态。
-#           1. 调用 docker.sh --rollback-reset-warp 恢复旧容器/镜像/数据；
-#           2. 回滚成功后提交 previous_xray_config + previous_script_config；仅当
-#              Xray 原本在运行（_WARP_RESET_XRAY_WAS_ACTIVE=1）时才 handler_restart，
-#              用户刻意停止的服务不得因为一次失败的重置被启动（失败按「回滚不完整」
-#              降级处理）；
-#           3. 回滚不完整时把 .xray.warp=0 落盘并用关闭 WARP 的配置重建运行态，
-#              避免运行配置继续引用不可用的 WARP 出站（分流黑洞），最后输出
-#              reset_rollback_fail 提示再次执行重置修复。
-# 参数:
-#   $1: previous_script_config - 重置前的脚本配置
-#   $2: previous_xray_config   - 重置前的运行配置
-# 返回值: 0-已恢复到重置前状态 1-回滚不完整（已按关闭 WARP 降级并提示修复）
-# =============================================================================
+# 回滚容器后复查原 WARP 端点。若无法恢复，尝试成对提交禁用 WARP 的
+# 配置并保留分流规则；拒绝覆盖操作期间的手工改动。
 function _warp_reset_rollback() {
-    local previous_script_config="$1"
-    local previous_xray_config="$2"
+    local previous_script_config="$1" previous_xray_config="$2"
     local rollback_status=0
-
-    # 回滚期间的清理动作不得再次触发本事务的 trap。
+    local -a refresh=(refresh "${_WARP_RESET_XRAY_WAS_ACTIVE}" "${_WARP_RESET_XRAY_WAS_ENABLED}")
     _WARP_RESET_ACTIVE=0
     trap - EXIT HUP INT TERM
 
     SCRIPT_CONFIG="${previous_script_config}"
+    XRAY_CONFIG="${previous_xray_config}"
     if ! exec_docker '--rollback-reset-warp'; then
         rollback_status=1
-    elif ! commit_xray_and_script_config "${previous_xray_config}" "${previous_script_config}"; then
+    elif jq -e '(.xray.warp | tonumber?) == 1' <<<"${previous_script_config}" >/dev/null &&
+        ! exec_docker '--warp-health' && ! exec_docker '--wait-restored-warp'; then
         rollback_status=1
-    elif [[ "${_WARP_RESET_XRAY_WAS_ACTIVE:-1}" -eq 1 ]] && ! handler_restart; then
-        rollback_status=1
+    elif [[ "${_WARP_RESET_APPLY_STARTED}" == 1 ]]; then
+        if ! runtime_guard_assert_current ||
+            ! commit_xray_and_script_config "${previous_xray_config}" "${previous_script_config}" ||
+            ! handler_restart "${refresh[@]}"; then
+            rollback_status=1
+        fi
     fi
-
     if [[ "${rollback_status}" -eq 0 ]]; then
         log_config "$(t ".${CUR_FILE}.warp.reset_recovered")" >&2
         return 0
     fi
 
-    # 容器回滚不完整：关闭 WARP 位并重建运行配置，保证不会有规则继续指向
-    # 可能已消失的 WARP 出站；持久化 .rules 仍保留，修复后重新开启即可恢复。
-    SCRIPT_CONFIG="$(printf '%s\n' "${previous_script_config}" | jq '.xray.warp = 0')" ||
-        SCRIPT_CONFIG="${previous_script_config}"
-    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" >/dev/null 2>&1 || true
-    if handler_xray_config 1; then
-        # 原本未运行时只落盘关闭 WARP 的配置，不启动服务。
-        if [[ "${_WARP_RESET_XRAY_WAS_ACTIVE:-1}" -eq 1 ]]; then
-            handler_restart || true
-        fi
+    if runtime_guard_assert_current &&
+        SCRIPT_CONFIG="$(jq '.xray.warp = 0' <<<"${previous_script_config}")" &&
+        handler_xray_config 1 && handler_restart "${refresh[@]}"; then
+        log_error "$(t ".${CUR_FILE}.warp.reset_rollback_fail")" >&2
+    else
+        log_error "$(t ".${CUR_FILE}.warp.reset_recovery_failed")" >&2
     fi
-    log_error "$(t ".${CUR_FILE}.warp.reset_rollback_fail")" >&2
     return 1
 }
 
@@ -5714,8 +5793,12 @@ function handler_reset_warp() {
     local previous_script_config='' previous_xray_config='' container_ip=''
 
     warp_status="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.warp // 0) | tonumber? // 0')" || return 1
-    if cmd_exists 'docker' && docker inspect xray-script-warp >/dev/null 2>&1; then
-        container_present=1
+    if cmd_exists 'docker' && [[ "${warp_status}" -ne 1 ]]; then
+        case "$(exec_docker '--warp-status')" in
+        enabled | unhealthy | stopped) container_present=1 ;;
+        missing) ;;
+        *) log_error "$(t ".${CUR_FILE}.docker_unavailable")" >&2; return 1 ;;
+        esac
     fi
     # 先判状态再谈 Docker：配置位未开启且没有容器时本次重置没有可做的事。
     if [[ "${warp_status}" -ne 1 && "${container_present}" -eq 0 ]]; then
@@ -5756,15 +5839,14 @@ function handler_reset_warp() {
         log_error "$(t ".${CUR_FILE}.warp.config_unavailable")" >&2
         return 1
     fi
-    # 快照 Xray 是否本来在运行：失败回滚只恢复配置文件，不能把用户刻意停止的
-    # 服务启动（handler_restart 对 inactive 服务会 start+enable）。
-    _WARP_RESET_XRAY_WAS_ACTIVE=1
-    if cmd_exists 'systemctl' && ! systemctl -q is-active xray; then
-        _WARP_RESET_XRAY_WAS_ACTIVE=0
-    fi
+    validate_warp_listeners "${previous_xray_config}" || return 1
+    runtime_guard_preflight || return 1
+    _WARP_RESET_XRAY_WAS_ACTIVE=0
+    _WARP_RESET_XRAY_WAS_ENABLED=0
+    _WARP_RESET_APPLY_STARTED=0
+    systemctl -q is-active xray && _WARP_RESET_XRAY_WAS_ACTIVE=1
+    systemctl -q is-enabled xray && _WARP_RESET_XRAY_WAS_ENABLED=1
 
-    # 事务保护覆盖 clean → prepare → apply → commit 全程：中途 Ctrl-C/SIGHUP
-    # 或意外退出都会回滚容器事务并恢复旧配置，不留下悬挂的重置事务。
     _WARP_RESET_ACTIVE=1
     _WARP_RESET_COMMITTED=0
     _WARP_RESET_PREVIOUS_SCRIPT_CONFIG="${previous_script_config}"
@@ -5785,27 +5867,28 @@ function handler_reset_warp() {
         return 1
     fi
 
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    _WARP_RESET_APPLY_STARTED=1
+    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
         _warp_reset_disarm_traps
         return 1
     fi
 
-    if ! exec_docker '--commit-reset-warp'; then
+    if [[ "${warp_status}" -ne 1 ]] && ! exec_docker '--disable-warp'; then
+        log_error "$(t ".${CUR_FILE}.warp.disable_container_fail")" >&2
         _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
         _warp_reset_disarm_traps
         return 1
     fi
-
-    # 提交成功：先标记再解除 trap，避免兜底回滚已提交的事务。
+    if ! runtime_guard_assert_current || ! exec_docker '--commit-reset-warp' "${warp_status}" defer; then
+        _warp_reset_rollback "${previous_script_config}" "${previous_xray_config}" || true
+        _warp_reset_disarm_traps
+        return 1
+    fi
     _WARP_RESET_COMMITTED=1
     _warp_reset_disarm_traps
+    exec_docker '--finish-reset-warp' || log_warn "$(t '.docker.warp.reset.cleanup_warn')" >&2
     if [[ "${warp_status}" -ne 1 ]]; then
-        # 进入时 WARP 处于关闭状态（只残留容器）：重建后保持关闭语义，停掉新容器，
-        # 避免配置位与容器状态不一致、菜单显示「检测到遗留容器」。
-        if ! exec_docker '--disable-warp'; then
-            log_warn "$(t ".${CUR_FILE}.warp.disable_container_fail")" >&2
-        fi
         log_config "$(t ".${CUR_FILE}.warp.reset_disabled_done")" >&2
         return 0
     fi
@@ -5828,10 +5911,12 @@ function handler_reset_warp() {
 # 返回值: 无 (通过调用其他脚本执行操作)
 # =============================================================================
 function handler_nginx_install() {
-    # 确保服务用户和共享组存在
+    local version='' fresh=0
+    require_managed_nginx install || return 1
     ensure_service_users || return 1
     # 检查 nginx 命令是否存在
-    if ! cmd_exists 'nginx'; then
+    if [[ ! -x /usr/sbin/nginx ]] || ! nginx_candidate_version /usr/sbin/nginx >/dev/null; then
+        fresh=1
         local install_mode_reply
         while true; do
             log_config "$(t ".${CUR_FILE}.nginx.install_mode_prompt")" >&2
@@ -5844,43 +5929,33 @@ function handler_nginx_install() {
         done
 
         if [[ "${install_mode_reply}" == "1" ]]; then
-            # 使用预编译二进制
-            bash "${NGINX_PATH}" --install --prebuilt || return 1
+            local status=0
+            bash "${NGINX_PATH}" --install --prebuilt || status=$?
+            if [[ "${status}" == 78 ]]; then
+                log_config "$(t '.nginx.prebuilt.compile_prompt')" >&2
+                install_mode_reply="$(read_line_or_abort)" || return 1
+                [[ "${install_mode_reply,,}" == y ]] || return 1
+                bash "${NGINX_PATH}" --install --brotli || return 1
+            elif [[ "${status}" != 0 ]]; then
+                return 1
+            fi
         else
-            # 自行编译（带 Brotli 支持）
             bash "${NGINX_PATH}" --install --brotli || return 1
         fi
-        # 配置 Nginx
-        handler_nginx_config || return 1
-        # 获取 Nginx 版本
-        local NGINX_VERSION nginx_version_output
-        # nginx -V writes its version to stderr.  Keep the complete output so
-        # an incompatible binary (missing loader/library, unsupported glibc,
-        # etc.) cannot fail silently after the preceding directory messages.
-        if ! nginx_version_output="$(nginx -V 2>&1)"; then
-            log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
-            [[ -n "${nginx_version_output}" ]] && printf '%s\n' "${nginx_version_output}" >&2
-            return 1
-        fi
-        NGINX_VERSION="$(printf '%s\n' "${nginx_version_output}" | sed -n 's#^nginx version: nginx/##p' | head -n 1)"
-        if [[ -z "${NGINX_VERSION}" ]]; then
-            log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
-            printf '%s\n' "${nginx_version_output}" >&2
-            return 1
-        fi
-        # 更新脚本配置中的 Nginx 版本
-        SCRIPT_CONFIG=$(echo "${SCRIPT_CONFIG}" | jq --arg version "${NGINX_VERSION}" '.nginx.version = $version')
-        # 将更新后的脚本配置写入文件
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
     else
-        # 已安装的 Nginx 也要迁移 systemd unit 和共享 Socket 目录权限。
         bash "${NGINX_PATH}" --service-config || return 1
-        # 系统中存在 nginx 命令并不代表脚本的受管配置已经安装。
-        if [[ ! -f "${NGINX_CONFIG_DIR}/nginx.conf" ||
-            ! -d "${NGINX_CONFIG_DIR}/sites-available" ]]; then
-            handler_nginx_config || return 1
-        fi
     fi
+    version="$(nginx_candidate_version /usr/sbin/nginx)" || {
+        log_error "$(t ".${CUR_FILE}.nginx.version_detect_fail")" >&2
+        return 1
+    }
+    if [[ "${fresh}" == 1 || ! -f "${NGINX_CONFIG_DIR}/nginx.conf" ||
+        ! -d "${NGINX_CONFIG_DIR}/sites-available" ]]; then
+        handler_nginx_config || return 1
+    fi
+    require_managed_nginx || return 1
+    SCRIPT_CONFIG="$(jq --arg version "${version}" '.nginx.version = $version' <<<"${SCRIPT_CONFIG}")" || return 1
+    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"
 }
 
 # =============================================================================
@@ -5891,7 +5966,7 @@ function handler_nginx_install() {
 # =============================================================================
 function handler_nginx_update() {
     # 调用 nginx.sh 更新 Nginx；其 update 分支会同时刷新 systemd 服务配置。
-    bash "${NGINX_PATH}" --update --brotli
+    bash "${NGINX_PATH}" --update
 }
 
 # =============================================================================
@@ -5902,7 +5977,7 @@ function handler_nginx_update() {
 # =============================================================================
 function handler_nginx_purge() {
     # 调用 nginx.sh 脚本卸载 Nginx
-    bash "${NGINX_PATH}" --purge
+    bash "${NGINX_PATH}" --purge || return 1
     # 重置 nginx 字段
     SCRIPT_CONFIG=$(reset_json_fields "${SCRIPT_CONFIG}" 'nginx')
     # 将重置后的脚本配置写入文件
@@ -5941,7 +6016,7 @@ function handler_nginx_cron() {
             # 添加新的 Nginx 更新 Cron 任务 (每天 3:00 执行)
             {
                 [[ -n "${current_crontab}" ]] && printf '%s\n' "${current_crontab}"
-                printf '%s\n' "0 3 * * * ${NGINX_PATH} --update --brotli >/dev/null 2>&1"
+                printf '%s\n' "0 3 * * * ${NGINX_PATH} --update >/dev/null 2>&1"
             } | awk 'NF && !seen[$0]++' | crontab - || return 1
             # 打印开启 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.nginx.open_cron")" >&2
@@ -6027,7 +6102,7 @@ function handler_sync_nginx_xhttp_path() {
     protocol_uses_nginx "${config_tag}" "$(get_cdn_backend)" || return 0
 
     xhttp_path="$(normalize_xhttp_path "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.path // ""')")"
-    if [[ -z "${xhttp_path}" ]] || ! validate_xhttp_path "${xhttp_path}"; then
+    if [[ -z "${xhttp_path}" ]] || ! validate_nginx_xhttp_path "${xhttp_path}"; then
         log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
         return 1
     fi
@@ -6228,13 +6303,34 @@ function handler_sync_nginx_xhttp_path() {
 # 参数: 无
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
+function validate_nginx_effective_config() {
+    local parsed domain domains
+    # -T runs the same test as -t and reports the files actually included.
+    parsed="$(/usr/sbin/nginx -T -c "${NGINX_CONFIG_DIR}/nginx.conf")" || return 1
+    current_protocol_uses_nginx || return 0
+    grep -Fxq "# configuration file ${NGINX_CONFIG_DIR}/modules-enabled/stream.conf:" <<<"${parsed}" &&
+        grep -Eq '^[[:space:]]*listen[[:space:]]+443[[:space:]]+reuseport;' <<<"${parsed}" || return 1
+    domains="$(jq -er 'if (.xray.tag | ascii_downcase) == "sni"
+        then [.nginx.domain,.nginx.cdn] else [.nginx.cdn] + [(.nginx.cdnDown // "") | select(length > 0)] end |
+        if all(.[]; type == "string" and length > 0) then .[] else error("missing nginx domain") end' <<<"${SCRIPT_CONFIG}")" || return 1
+    while IFS= read -r domain; do
+        nginx_site_is_managed "${domain}" &&
+            grep -Fxq "# configuration file ${NGINX_CONFIG_DIR}/sites-enabled/${domain}.conf:" <<<"${parsed}" || return 1
+    done <<<"${domains}"
+}
+
 function handler_nginx_start() {
+    require_managed_nginx || return 1
     handler_sync_nginx_xhttp_path || return 1
-    if cmd_exists nginx && ! nginx -t; then
+    if ! validate_nginx_effective_config; then
         log_error "$(t ".${CUR_FILE}.nginx.config_invalid")" >&2
         return 1
     fi
-    if ! systemctl -q is-active nginx && ! systemctl -q start nginx; then
+    if systemctl -q is-active nginx; then
+        if [[ "${1:-}" == recover || "${NGINX_CONFIG_CHANGED}" == 1 ]]; then
+            systemctl -q reload nginx || return 1
+        fi
+    elif ! systemctl -q start nginx; then
         log_error "$(t ".${CUR_FILE}.nginx.start_fail")" >&2
         return 1
     fi
@@ -6256,6 +6352,7 @@ function handler_nginx_start() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_nginx_stop() {
+    require_managed_nginx owned || return 1
     if systemctl -q is-active nginx && ! systemctl -q stop nginx; then
         log_error "$(t ".${CUR_FILE}.cdn_direct.nginx_stop_fail")" >&2
         return 1
@@ -6293,6 +6390,7 @@ function handler_disable_cdn_web_stack() {
 # 返回值: 无 (通过 systemctl 命令执行操作)
 # =============================================================================
 function handler_nginx_restart() {
+    require_managed_nginx || return 1
     local nginx_conf="${NGINX_CONFIG_DIR}/nginx.conf"
     if [[ -f "${nginx_conf}" ]]; then
         sed -i \
@@ -6320,7 +6418,7 @@ function handler_nginx_restart() {
     fi
 
     handler_sync_nginx_xhttp_path || return 1
-    if cmd_exists nginx && ! nginx -t; then
+    if ! validate_nginx_effective_config; then
         log_error "$(t ".${CUR_FILE}.nginx.config_invalid")" >&2
         return 1
     fi
@@ -6658,6 +6756,7 @@ function restore_change_domain_transaction() {
             restore_status=1
     done <"${transaction_dir}/manifest.tsv"
 
+    [[ "${2:-1}" == 1 ]] || return 1
     if [[ -f "${transaction_dir}/script-config.state" &&
         ! -L "${transaction_dir}/script-config.state" ]] &&
         script_state="$(<"${transaction_dir}/script-config.state")"; then
@@ -6719,6 +6818,18 @@ function create_change_domain_transaction() {
     if [[ -n "${new_domain}" && "${new_domain}" != "${old_domain}" ]]; then
         domains+=("${new_domain}")
     fi
+    # Web selection and path reconciliation can also touch the companion site.
+    local companion companions
+    companions="$(jq -r '[.nginx.domain,.nginx.cdn,.nginx.cdnDown] |
+        map(select(type == "string" and length > 0)) | unique[]' <<<"${SCRIPT_CONFIG}")" || {
+        cleanup_change_domain_transaction "${transaction_dir}" || true
+        return 1
+    }
+    while IFS= read -r companion; do
+        if [[ -n "${companion}" && "${companion}" != "${old_domain}" && "${companion}" != "${new_domain}" ]]; then
+            domains+=("${companion}")
+        fi
+    done <<<"${companions}"
     for domain in "${domains[@]}"; do
         if ! snapshot_change_domain_transaction_path \
                 "${transaction_dir}" "sites-available/${domain}.conf" ||
@@ -6738,223 +6849,14 @@ function create_change_domain_transaction() {
     printf '%s\n' "${transaction_dir}"
 }
 
-function rollback_change_domain_transaction() {
-    local transaction_dir="$1"
-    local restart_nginx="$2"
-    local rollback_status=0
-
-    restore_change_domain_transaction "${transaction_dir}" ||
-        rollback_status=1
-    if [[ "${restart_nginx}" != 'n' ]] &&
-        ! handler_nginx_restart; then
-        rollback_status=1
-    fi
-    # Restart reconciliation may normalize enabled-site links. Reapply the
-    # journal once more so rollback still returns the exact pre-call types,
-    # targets and metadata after the old runtime has been recovered.
-    if [[ "${restart_nginx}" != 'n' ]] &&
-        ! restore_change_domain_transaction "${transaction_dir}"; then
-        rollback_status=1
-    fi
-    if [[ "${rollback_status}" -eq 0 ]]; then
-        cleanup_change_domain_transaction "${transaction_dir}" ||
-            rollback_status=1
-    fi
-    if [[ "${rollback_status}" -ne 0 ]]; then
-        echo "Change-domain rollback failed; transaction retained at: ${transaction_dir}" >&2
-    fi
-    return "${rollback_status}"
-}
-
-# =============================================================================
-# 函数名称: handler_change_domain
-# 功能描述: 更改 Nginx 配置中的域名 (包括 SSL 证书)。
-#           1. 获取旧域名。
-#           2. 读取新域名 (如果未提供)。
-#           3. 如果旧域名存在，则停止其证书续签并删除配置文件。
-#           4. 复制并修改新的站点配置模板。
-#           5. 申请新的 SSL 证书。
-#           6. 更新脚本配置中的域名。
-#           7. 调用 handler_nginx_restart 重启 Nginx 服务。
-# 参数:
-#   $1: target_domain - 目标域名类型 ("domain" 或 "cdn")
-#   $2: stop_cert_service - 管理停止证书签发服务类型 ("n", 或默认的 "y")
-# 返回值: 无 (通过文件操作和调用其他脚本执行)
-# =============================================================================
-function handler_change_domain() {
-    # 获取 XHTTP PATH
-    local XHTTP_PATH CONFIG_TAG
-    XHTTP_PATH="$(normalize_xhttp_path "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.path // ""')")"
-    CONFIG_TAG="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')"
-    if { protocol_uses_xhttp "${CONFIG_TAG}" && [[ -z "${XHTTP_PATH}" ]]; } ||
-        ! validate_xhttp_path "${XHTTP_PATH}"; then
-        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
-        return 1
-    fi
-    # 获取目标域名类型参数
-    local target_domain="$1"
-    # 获取管理停止证书签发服务参数
-    local stop_cert_service="${2:-y}"
-    local restart_nginx="${3:-y}"
-    case "${target_domain}" in
-    domain | cdn | cdnDown) ;;
-    *) return 1 ;;
-    esac
-    # 从脚本配置中获取旧域名
-    local old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx[$key] // ""')"
-    # 如果 CONFIG_DATA 中没有新域名，且 stop_cert_service 为 "y"，则读取用户输入
-    local input_domain_key="${target_domain}"
-    [[ "${target_domain}" == 'cdnDown' ]] && input_domain_key='cdn-down'
-    if [[ -z "${CONFIG_DATA["${input_domain_key}"]+set}" && "${stop_cert_service}" == "y" ]]; then
-        if [[ -n "${old_domain}" ]]; then
-            exec_read 'only-change-domain' || return 1
-        fi
-        exec_read "${input_domain_key}" || return 1
-    elif [[ -z "${CONFIG_DATA["${input_domain_key}"]+set}" ]]; then
-        CONFIG_DATA["${input_domain_key}"]="${old_domain}"
-    fi
-    local new_domain="${CONFIG_DATA["${input_domain_key}"]:-}"
-    if [[ "${target_domain}" == 'cdnDown' ]]; then
-        local uplink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
-        if [[ -n "${new_domain}" && "${new_domain,,}" == "${uplink_domain,,}" ]]; then
-            log_error "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
-            return 1
-        fi
-    elif [[ "${target_domain}" == 'cdn' ]]; then
-        local downlink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
-        if [[ -n "${downlink_domain}" && "${new_domain,,}" == "${downlink_domain,,}" ]]; then
-            log_error "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
-            return 1
-        fi
-    fi
-    local transaction_dir
-    if ! transaction_dir="$(
-        create_change_domain_transaction "${old_domain}" "${new_domain}"
-    )"; then
-        return 1
-    fi
-    if [[ "${target_domain}" == 'cdnDown' && -z "${new_domain}" ]]; then
-        if [[ -n "${old_domain}" ]] && {
-            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
-            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n';
-        }; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '
-            .nginx.certificates //= {} |
-            .nginx.cdnDown = "" |
-            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
-            .xray.cdnDownCertHostname = "" |
-            .xray.cdnDownCertSource = "" |
-            .xray.cdnDownCertFullchain = "" |
-            .xray.cdnDownCertPrivkey = ""
-        ')"
-        # Removing the downlink site must also remove its public SNI map
-        # entry; otherwise it keeps reaching the uplink/default TLS site.
-        if [[ "${CONFIG_TAG,,}" == 'cdn' && "$(get_cdn_backend)" == 'nginx' ]]; then
-            local downlink_stream_temp
-            downlink_stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
-                rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            }
-            if ! render_nginx_stream_config "${downlink_stream_temp}" ||
-                ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
-                ! mv -f -- "${downlink_stream_temp}" "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
-                rm -f -- "${downlink_stream_temp}"
-                rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ "${restart_nginx}" != 'n' ]] && ! handler_nginx_restart; then
-            rollback_change_domain_transaction "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ -n "${old_domain}" && "${stop_cert_service}" == 'y' ]] && acme_manages_certificate "${old_domain}"; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'y' || true
-        fi
-        cleanup_change_domain_transaction "${transaction_dir}" || return 1
-        return 0
-    fi
-    local site_conf="${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"
-    local template_domain="${target_domain}"
-    [[ "${target_domain}" == 'cdnDown' ]] && template_domain='cdn'
-    local manage_site_conf="y"
-    # 完整安装必须按当前模式重建站点。否则从 SNI 切换到 CDN 时会继续使用
-    # Unix Socket 监听配置，看起来仍像 SNI 模式。
-    if [[ -e "${site_conf}" && "${stop_cert_service}" != "n" ]]; then
-        manage_site_conf="n"
-    fi
-    if [[ "${manage_site_conf}" == "y" ]]; then
-        if [[ -n "${old_domain}" ]]; then
-            if ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
-                ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n'; then
-                rollback_change_domain_transaction \
-                    "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        if [[ "${new_domain}" != "${old_domain}" ]]; then
-            if ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" 'n' ||
-                ! remove_change_domain_transaction_target \
-                    "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf" 'n'; then
-                rollback_change_domain_transaction \
-                    "${transaction_dir}" "${restart_nginx}" || true
-                return 1
-            fi
-        fi
-        # 复制站点配置模板到 available 目录
-        if ! cp -f \
-                "${CONFIG_DIR}/nginx/conf/sites-available/${template_domain}.example.com.conf" \
-                "${site_conf}" ||
-        # 替换配置文件中的 example.com 为实际域名
-            ! sed -i "s|example.com|${new_domain}|g" "${site_conf}" ||
-        # 替换配置文件中的 /yourpath 为 xhttp path
-            ! sed -i "s|/yourpath|${XHTTP_PATH}|g" "${site_conf}"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-        if [[ "${CONFIG_TAG,,}" == "cdn" && ( "${target_domain}" == "cdn" || "${target_domain}" == "cdnDown" ) ]]; then
-            # CDN sites share the Xray Unix socket. Keep that listener and add
-            # the domain name; converting both sites to listen 443 creates
-            # duplicate listen options when an optional downlink is enabled.
-            # Nginx accepts the socket options (ssl/backlog/proxy_protocol)
-            # only on the first server block. A second server block that
-            # repeats the options is rejected as "duplicate listen options"
-            # for the Unix socket, even when the options are identical. Keep
-            # the full options on the uplink site and use a bare listen on the
-            # downlink site; the shared socket retains SSL/PROXY settings.
-            if [[ "${target_domain}" == "cdnDown" ]]; then
-                if ! sed -i -E \
-                    's|^([[:space:]]*listen[[:space:]]+)unix:/dev/shm/nginx/cdn_to_nginx\.sock[[:space:]]+ssl[^;]*;|\1unix:/dev/shm/nginx/cdn_to_nginx.sock;|' \
-                    "${site_conf}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                fi
-            fi
-            if ! grep -q "server_name" "${site_conf}"; then
-                if ! sed -i "/^[[:space:]]*server[[:space:]]*{/a\\    server_name               ${new_domain};" "${site_conf}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                fi
-            fi
-        fi
-    fi
-    # 创建从 available 到 enabled 的软链接
-    local cert_source_reply="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].source // ""')"
-    local cached_hostname="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].hostname // ""')"
-    local cached_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].fullchain // ""')"
-    local cached_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].privkey // ""')"
+# Read all certificate choices before removing any site. The caller owns
+# the result variables used by the staging and commit helpers below.
+function read_domain_certificate_inputs() {
+    cert_source_reply="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].source // ""')" || return 1
+    local cached_hostname
+    cached_hostname="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].hostname // ""')" || return 1
+    cached_fullchain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].fullchain // ""')" || return 1
+    cached_privkey="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx.certificates[$key].privkey // ""')" || return 1
 
     # 证书缓存只属于它签发时使用的主机名，不能按 SNI/CDN 角色盲目复用。
     if [[ "${cached_hostname}" != "${new_domain}" ]]; then
@@ -6991,9 +6893,7 @@ function handler_change_domain() {
         cert_source_reply="$(read_line_or_abort)" || return 1
         cert_source_reply="${cert_source_reply:-1}"
     done
-    local cert_ok=false
     if [[ "${cert_source_reply}" == "2" ]]; then
-        local cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
         local user_fullchain="${cached_fullchain}"
         local user_privkey="${cached_privkey}"
         if [[ -z "${user_fullchain}" || -z "${user_privkey}" || ! -r "${user_fullchain}" || ! -r "${user_privkey}" ]]; then
@@ -7022,8 +6922,102 @@ function handler_change_domain() {
         fi
         cached_fullchain="${user_fullchain}"
         cached_privkey="${user_privkey}"
+        if ! validate_cdn_direct_certificate "${user_fullchain}" "${user_privkey}" "${new_domain}"; then
+            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
+            return 1
+        fi
+    else
+        cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
+        if [[ "${cert_reuse_choice}" == new && -z "$(jq -r '.nginx.ca // ""' <<<"${SCRIPT_CONFIG}")" ]]; then
+            exec_read email || return 1
+        fi
+    fi
+}
+
+# Stage files only. The transaction caller owns rollback on errors and signals.
+function stage_domain_files() {
+    if [[ "${target_domain}" == 'cdnDown' && -z "${new_domain}" ]]; then
+        if [[ -n "${old_domain}" ]] && {
+            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" 'n' ||
+            ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" 'n';
+        }; then
+            return 1
+        fi
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '
+            .nginx.certificates //= {} |
+            .nginx.cdnDown = "" |
+            .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
+            .xray.cdnDownCertHostname = "" |
+            .xray.cdnDownCertSource = "" |
+            .xray.cdnDownCertFullchain = "" |
+            .xray.cdnDownCertPrivkey = ""
+        ')"
+        # Removing the downlink site must also remove its public SNI map
+        # entry; otherwise it keeps reaching the uplink/default TLS site.
+        if [[ "${CONFIG_TAG,,}" == 'cdn' && "$(get_cdn_backend)" == 'nginx' ]]; then
+            local downlink_stream_temp
+            downlink_stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
+                return 1
+            }
+            if ! render_nginx_stream_config "${downlink_stream_temp}" ||
+                ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n' ||
+                ! mv -f -- "${downlink_stream_temp}" "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
+                rm -f -- "${downlink_stream_temp}"
+                return 1
+            fi
+        fi
+        if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+            return 1
+        fi
+        return 0
+    fi
+    local site_conf="${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"
+    local template_domain="${target_domain}"
+    [[ "${target_domain}" == 'cdnDown' ]] && template_domain='cdn'
+    if [[ -n "${old_domain}" && "${old_domain}" != "${new_domain}" ]]; then
+        remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-available/${old_domain}.conf" n &&
+            remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${old_domain}.conf" n || return 1
+    fi
+    if [[ ! -e "${site_conf}" || "${stop_cert_service}" == n || "${old_domain}" != "${new_domain}" ]]; then
+        remove_change_domain_transaction_target "${site_conf}" n &&
+            remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf" n || return 1
+        if ! cp -f \
+                "${CONFIG_DIR}/nginx/conf/sites-available/${template_domain}.example.com.conf" \
+                "${site_conf}" ||
+        # 替换配置文件中的 example.com 为实际域名
+            ! sed -i "s|example.com|${new_domain}|g" "${site_conf}" ||
+        # 替换配置文件中的 /yourpath 为 xhttp path
+            ! sed -i "s|/yourpath|${XHTTP_PATH}|g" "${site_conf}"; then
+            return 1
+        fi
+        if [[ "${CONFIG_TAG,,}" == "cdn" && ( "${target_domain}" == "cdn" || "${target_domain}" == "cdnDown" ) ]]; then
+            # CDN sites share the Xray Unix socket. Keep that listener and add
+            # the domain name; converting both sites to listen 443 creates
+            # duplicate listen options when an optional downlink is enabled.
+            # Nginx accepts the socket options (ssl/backlog/proxy_protocol)
+            # only on the first server block. A second server block that
+            # repeats the options is rejected as "duplicate listen options"
+            # for the Unix socket, even when the options are identical. Keep
+            # the full options on the uplink site and use a bare listen on the
+            # downlink site; the shared socket retains SSL/PROXY settings.
+            if [[ "${target_domain}" == "cdnDown" ]]; then
+                if ! sed -i -E \
+                    's|^([[:space:]]*listen[[:space:]]+)unix:/dev/shm/nginx/cdn_to_nginx\.sock[[:space:]]+ssl[^;]*;|\1unix:/dev/shm/nginx/cdn_to_nginx.sock;|' \
+                    "${site_conf}"; then
+                    return 1
+                fi
+            fi
+            if ! grep -q "server_name" "${site_conf}"; then
+                if ! sed -i "/^[[:space:]]*server[[:space:]]*{/a\\    server_name               ${new_domain};" "${site_conf}"; then
+                    return 1
+                fi
+            fi
+        fi
+    fi
+    local cert_ok=false cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
+    if [[ "${cert_source_reply}" == 2 ]]; then
         if install_custom_nginx_certificate_pair \
-            "${user_fullchain}" "${user_privkey}" \
+            "${cached_fullchain}" "${cached_privkey}" \
             "${new_domain}" "${cert_dir}"; then
             cert_ok=true
         else
@@ -7039,8 +7033,6 @@ function handler_change_domain() {
     if [[ "${cert_source_reply}" != "2" && "${cert_ok}" != true ]]; then
         local CA_EMAIL="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.ca')"
         # 非首次安装时，检测已有证书并询问用户
-        local cert_reuse_choice
-        cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
 
         if [[ "${cert_reuse_choice}" != "new" ]]; then
             # 用户选择复用已有证书
@@ -7076,16 +7068,10 @@ function handler_change_domain() {
             # 用户选择重新申请证书
             # 如果 CA 邮箱为空，则读取邮箱
             if [[ -z "${CA_EMAIL}" ]]; then
-                exec_read 'email' || {
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
-                    return 1
-                }
-                CA_EMAIL="${CONFIG_DATA['email']}"
-                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')"
+                CA_EMAIL="${CONFIG_DATA[email]:-}"
+                [[ -n "${CA_EMAIL}" ]] || return 1
+                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ca "${CA_EMAIL}" '.nginx.ca = $ca')" || return 1
                 if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-                    rollback_change_domain_transaction \
-                        "${transaction_dir}" "${restart_nginx}" || true
                     return 1
                 fi
             fi
@@ -7099,7 +7085,6 @@ function handler_change_domain() {
     fi
     if [[ "${cert_ok}" == true ]]; then
         # 设置证书目录权限，确保 nginx worker 可读
-        local cert_dir="${NGINX_CONFIG_DIR}/certs/${new_domain}"
         if ! validate_tls_certificate_pair "${cert_dir}/fullchain.pem" "${cert_dir}/privkey.pem" ||
             ! certificate_matches_server_name "${cert_dir}/fullchain.pem" "${new_domain}"; then
             cert_ok=false
@@ -7115,12 +7100,10 @@ function handler_change_domain() {
         fi
     fi
     if [[ "${cert_ok}" != true ]]; then
-        rollback_change_domain_transaction \
-            "${transaction_dir}" "${restart_nginx}" || true
         return 1
     fi
     # 更新脚本配置中的域名和该站点独立的证书来源。
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" '.nginx[$key] = $domain')"
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" '.nginx[$key] = $domain')" || return 1
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
         --arg key "${target_domain}" \
         --arg hostname "${new_domain}" \
@@ -7130,18 +7113,15 @@ function handler_change_domain() {
         .nginx.certificates //= {} |
         .nginx.certificates[$key] = {hostname:$hostname,source:$source,fullchain:$fullchain,privkey:$privkey} |
         del(.nginx.certSource,.nginx.certFullchain,.nginx.certPrivkey)
-    ')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${old_domain}" 'if $key == "domain" then del(.target[$key]) else . end')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.target = $domain else . end')"
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.serverNames = [$domain] else . end')"
+    ')" || return 1
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.target = $domain else . end')" || return 1
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg key "${target_domain}" --arg domain "${new_domain}" 'if $key == "domain" then .xray.serverNames = [$domain] else . end')" || return 1
     # SNI and CDN-with-Nginx both need the stream proxy to own public TCP 443.
     # CDN direct-to-Xray deliberately omits it because Xray owns 443 itself.
     if [[ "${CONFIG_TAG,,}" == "sni" ||
         ( "${CONFIG_TAG,,}" == "cdn" && "$(get_cdn_backend)" == "nginx" ) ]]; then
         local stream_temp
         stream_temp="$(mktemp "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf.tmp.XXXXXX")" || {
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         }
         if ! remove_change_domain_transaction_target \
@@ -7150,22 +7130,16 @@ function handler_change_domain() {
             ! mv -f -- "${stream_temp}" \
                 "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf"; then
             rm -f -- "${stream_temp}"
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         fi
     else
         if ! remove_change_domain_transaction_target \
             "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n'; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         fi
     fi
     # 将更新后的脚本配置写入文件
     if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
-        rollback_change_domain_transaction \
-            "${transaction_dir}" "${restart_nginx}" || true
         return 1
     fi
     # 如果仅更新域名
@@ -7178,14 +7152,10 @@ function handler_change_domain() {
                 "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" 'n' ||
             ! cp -a -- "${old_site_snapshot}" \
                 "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         fi
         local site_temp
         site_temp="$(mktemp "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf.tmp.XXXXXX")" || {
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         }
         if ! render_managed_site_domain \
@@ -7193,49 +7163,214 @@ function handler_change_domain() {
             ! mv -f -- "${site_temp}" \
                 "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf"; then
             rm -f -- "${site_temp}"
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         fi
         # 创建从 available 到 enabled 的软链接
         if ! ln -sfn \
             "${NGINX_CONFIG_DIR}/sites-available/${new_domain}.conf" \
             "${NGINX_CONFIG_DIR}/sites-enabled/${new_domain}.conf"; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
             return 1
         fi
     fi
-    if [[ "${restart_nginx}" != 'n' ]]; then
-        if ! handler_nginx_restart; then
-            rollback_change_domain_transaction \
-                "${transaction_dir}" "${restart_nginx}" || true
-            return 1
-        fi
-    fi
-
-    if [[ -n "${old_domain}" && "${stop_cert_service}" == 'y' ]] &&
-        acme_manages_certificate "${old_domain}"; then
-        if [[ "${old_domain}" != "${new_domain}" ]]; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'y' ||
-                true
-        elif [[ "${cert_source_reply}" == '2' ]]; then
-            cleanup_acme_certificate_if_unused "${old_domain}" 'n' ||
-                true
-        fi
-    fi
-    if ! cleanup_change_domain_transaction "${transaction_dir}"; then
-        echo "Change-domain transaction cleanup failed; retained at: ${transaction_dir}" >&2
-        return 1
-    fi
+    return 0
 }
 
-# =============================================================================
-# 函数名称: handler_renew_ssl
-# 功能描述: 强制续期所有由 acme.sh 管理的 SSL 证书。
-# 参数: 无
-# 返回值: 无 (通过文件操作和调用其他脚本执行)
-# =============================================================================
+function rollback_change_domain_transaction() {
+    local transaction_dir="$1" restore_nginx="$2" result=0
+    local copy='' runtime_safe=1 script_safe=1
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]]; then
+        [[ "$(runtime_guard_file_digest "${XRAY_CONFIG_PATH}")" == "${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}" ]] || runtime_safe=0
+        [[ "$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")" == "${_XRAY_RUNTIME_GUARD_SCRIPT_DIGEST}" ]] || script_safe=0
+    fi
+    if [[ "${runtime_safe}" != 1 || "${script_safe}" != 1 ]]; then
+        runtime_guard_error 'configuration changed during rollback / 回滚时发现外部配置变更'
+        result=1
+    fi
+    restore_change_domain_transaction "${transaction_dir}" "${script_safe}" || result=1
+    if [[ -f "${transaction_dir}/runtime.json" && "${runtime_safe}" == 1 ]]; then
+        if ! copy="$(mktemp "${XRAY_CONFIG_PATH}.restore.XXXXXX")" ||
+            ! cp -p -- "${transaction_dir}/runtime.json" "${copy}" ||
+            ! mv -f -- "${copy}" "${XRAY_CONFIG_PATH}"; then
+            [[ -z "${copy}" ]] || rm -f -- "${copy}"
+            result=1
+        fi
+    fi
+    if [[ "${result}" -eq 0 && "${restore_nginx}" == y ]]; then
+        if [[ "${apply_runtime:-}" == apply ]]; then
+            handler_restore_configured_web_backend || result=1
+            if [[ "${nginx_active}" == 1 ]]; then
+                handler_nginx_start recover || result=1
+                if [[ "${nginx_enabled}" == 0 ]]; then
+                    systemctl -q disable nginx || result=1
+                fi
+            else
+                restore_nginx_service_state 0 "${nginx_enabled}" || result=1
+            fi
+            if [[ "${xray_attempted}" == 1 ]]; then
+                handler_restart refresh "${xray_active}" "${xray_enabled}" || result=1
+            fi
+            handler_restore_certificate_renewal_hooks || result=1
+        else
+            handler_nginx_restart || result=1
+        fi
+    fi
+    if [[ "${result}" -eq 0 ]]; then
+        cleanup_change_domain_transaction "${transaction_dir}" || result=1
+    fi
+    if [[ "${result}" -ne 0 ]]; then
+        echo "Change-domain rollback failed; transaction retained at: ${transaction_dir}" >&2
+    fi
+    return "${result}"
+}
+
+function apply_domain_transaction() (
+    local transaction_dir='' nginx_attempted=n xray_attempted=0
+    local xray_active=0 xray_enabled=0 nginx_active=0 nginx_enabled=0
+
+    function finish_domain_transaction() {
+        local status="$1"
+        txn_finish_enter ignore
+        if txn_should_rollback; then
+            rollback_change_domain_transaction "${transaction_dir}" "${nginx_attempted}" || status=1
+        elif [[ -n "${transaction_dir}" ]] && ! cleanup_change_domain_transaction "${transaction_dir}"; then
+            echo "Change-domain cleanup failed. Recovery files retained at ${transaction_dir}" >&2
+        fi
+        exit "${status}"
+    }
+
+    txn_begin finish_domain_transaction
+    transaction_dir="$(create_change_domain_transaction "${old_domain}" "${new_domain}")" || return 1
+    if [[ "${apply_runtime}" == apply ]]; then
+        runtime_guard_assert_current || return 1
+        [[ -f "${XRAY_CONFIG_PATH}" && ! -L "${XRAY_CONFIG_PATH}" ]] || return 1
+        cp -p -- "${XRAY_CONFIG_PATH}" "${transaction_dir}/runtime.json" || return 1
+        systemctl -q is-active xray && xray_active=1
+        systemctl -q is-enabled xray && xray_enabled=1
+        systemctl -q is-active nginx && nginx_active=1
+        systemctl -q is-enabled nginx && nginx_enabled=1
+    fi
+    txn_mark_mutation
+    # ACME may temporarily load a challenge configuration before the new
+    # Xray runtime is validated. Restore the previous live site on that path.
+    if [[ "${apply_runtime}" == apply && "${cert_source_reply}" == 1 ]]; then
+        nginx_attempted=y
+    fi
+    stage_domain_files || return 1
+    if [[ "${apply_runtime}" == apply ]]; then
+        # Validate and commit the Xray pair before exposing the new Nginx site.
+        handler_xray_config 1 || return 1
+        nginx_attempted=y
+        if [[ "${CONFIG_DATA[only-change-domain]:-n}" =~ ^[Yy]$ ]]; then
+            handler_nginx_restart || return 1
+        else
+            handler_web "$(jq -r '.nginx.web // "normal"' <<<"${SCRIPT_CONFIG}")" n || return 1
+        fi
+        xray_attempted=1
+        handler_restart refresh "${xray_active}" "${xray_enabled}" || return 1
+        handler_restore_certificate_renewal_hooks || return 1
+        runtime_guard_assert_current || return 1
+    elif [[ "${restart_nginx}" != n ]]; then
+        nginx_attempted=y
+        handler_nginx_restart || return 1
+    fi
+    txn_commit
+    # Stopping renewal or deleting an old deployed certificate is irreversible.
+    if [[ -n "${old_domain}" && ( "${stop_cert_service}" == y || "${apply_runtime}" == apply ) ]] &&
+        acme_manages_certificate "${old_domain}"; then
+        if [[ "${old_domain}" != "${new_domain}" ]]; then
+            cleanup_acme_certificate_if_unused "${old_domain}" y || log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+        elif [[ "${cert_source_reply}" == 2 ]]; then
+            cleanup_acme_certificate_if_unused "${old_domain}" n || log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+        fi
+    fi
+    return 0
+)
+
+# Standalone management passes "apply". During protocol installation the
+# outer installation journal activates all sites and the runtime together.
+function handler_change_domain() {
+    # 获取 XHTTP PATH
+    local XHTTP_PATH CONFIG_TAG
+    XHTTP_PATH="$(normalize_xhttp_path "$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.path // ""')")"
+    CONFIG_TAG="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')"
+    if { protocol_uses_xhttp "${CONFIG_TAG}" && [[ -z "${XHTTP_PATH}" ]]; } ||
+        ! validate_nginx_xhttp_path "${XHTTP_PATH}"; then
+        log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
+        return 1
+    fi
+    # 获取目标域名类型参数
+    local target_domain="$1"
+    # 获取管理停止证书签发服务参数
+    local stop_cert_service="${2:-y}"
+    local restart_nginx="${3:-y}"
+    case "${target_domain}" in
+    domain | cdn | cdnDown) ;;
+    *) return 1 ;;
+    esac
+    # 从脚本配置中获取旧域名
+    local old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r --arg key "${target_domain}" '.nginx[$key] // ""')"
+    # 如果 CONFIG_DATA 中没有新域名，且 stop_cert_service 为 "y"，则读取用户输入
+    local input_domain_key="${target_domain}"
+    [[ "${target_domain}" == 'cdnDown' ]] && input_domain_key='cdn-down'
+    if [[ -z "${CONFIG_DATA["${input_domain_key}"]+set}" && "${stop_cert_service}" == "y" ]]; then
+        if [[ -n "${old_domain}" ]]; then
+            exec_read 'only-change-domain' || return 1
+        fi
+        exec_read "${input_domain_key}" || return 1
+    elif [[ -z "${CONFIG_DATA["${input_domain_key}"]+set}" ]]; then
+        CONFIG_DATA["${input_domain_key}"]="${old_domain}"
+    fi
+    local new_domain="${CONFIG_DATA["${input_domain_key}"]:-}"
+    if [[ "${CONFIG_TAG,,}" == sni ]]; then
+        case "${target_domain}" in
+        domain) validate_sni_domains "${new_domain}" "$(jq -r '.nginx.cdn // ""' <<<"${SCRIPT_CONFIG}")" || return 1 ;;
+        cdn) validate_sni_domains "$(jq -r '.nginx.domain // ""' <<<"${SCRIPT_CONFIG}")" "${new_domain}" || return 1 ;;
+        *) return 1 ;;
+        esac
+    elif [[ "${target_domain}" == 'cdnDown' ]]; then
+        local uplink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
+        if [[ -n "${new_domain}" && "${new_domain,,}" == "${uplink_domain,,}" ]]; then
+            log_error "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
+            return 1
+        fi
+    elif [[ "${target_domain}" == 'cdn' ]]; then
+        local downlink_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
+        if [[ -n "${downlink_domain}" && "${new_domain,,}" == "${downlink_domain,,}" ]]; then
+            log_error "$(t ".${CUR_FILE}.cdn_split.domain_duplicate")" >&2
+            return 1
+        fi
+    fi
+    local apply_runtime="${4:-}" cert_source_reply='' cached_fullchain='' cached_privkey='' cert_reuse_choice=''
+    if ! nginx_site_can_replace "${old_domain}" || ! nginx_site_can_replace "${new_domain}"; then
+        log_error "$(t '.nginx.ownership_conflict')" >&2
+        return 1
+    fi
+    if [[ "${apply_runtime}" == apply ]]; then
+        require_managed_nginx || return 1
+        runtime_guard_preflight || return 1
+        if jq -e '(.xray.warp | tonumber?) == 1' <<<"${SCRIPT_CONFIG}" >/dev/null &&
+            ! obtain_warp_endpoint >/dev/null; then
+            log_error "$(t ".${CUR_FILE}.warp.unavailable")" >&2
+            return 1
+        fi
+    fi
+    if [[ -n "${new_domain}" ]]; then
+        read_domain_certificate_inputs || return 1
+    elif [[ "${target_domain}" != cdnDown ]]; then
+        return 1
+    fi
+    apply_domain_transaction || return 1
+    SCRIPT_CONFIG="$(jq -e . "${SCRIPT_CONFIG_PATH}")" || return 1
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]]; then
+        if [[ "${apply_runtime}" == apply ]]; then
+            runtime_guard_disarm
+        else
+            runtime_guard_refresh_script_digest || return 1
+        fi
+    fi
+    return 0
+}
+
 function handler_renew_ssl() {
     local config_tag consumer_lines managed_domain consumer server_name target_dir domain_key
     local -A prepared_domains=()
@@ -7394,6 +7529,7 @@ function handler_restore_configured_web_backend() {
 # =============================================================================
 function handler_web() {
     reject_nginx_action_in_cdn_direct_mode || return 1
+    require_managed_nginx || return 1
 
     local web="${1:-normal}"
     local restart_xray="${2:-y}"
@@ -7878,6 +8014,8 @@ function handler_reverse_share() {
 # 返回值: 无 (通过调用一系列处理器函数执行完整安装流程)
 # =============================================================================
 function handler_quick_install() {
+    local transition=''
+    current_protocol_uses_nginx && transition=from-nginx
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
     # Legacy quick installs still collect both post-quantum choices together,
     # before any package installation output begins.
@@ -7918,7 +8056,7 @@ function handler_quick_install() {
         handler_xray_config 1 || return 1
     fi
     # 重启 Xray 服务
-    handler_restart || return 1
+    handler_restart "${transition}" || return 1
     handler_restore_certificate_renewal_hooks || return 1
     # 显示分享链接
     handler_share || return 1
@@ -7947,6 +8085,9 @@ function main() {
     --relay|--routing|--warp|--reset-warp|--reverse|--lan-enable|--lan-disable|--lan-add|--lan-remove|--script-config|--xray-config|--change-port|--change-domain|--change-cdn-down|--cdn-backend|--quick|--install)
         runtime_guard_acquire_lock || return 1
         SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        case "${option}" in
+        --install|--quick|--script-config) migrate_legacy_xray_purge || return 1 ;;
+        esac
         runtime_guard_preflight || return 1
         ;;
     esac
@@ -7957,7 +8098,11 @@ function main() {
     --install) handler_install "$@" ;;        # 安装 Xray
     --version) handler_xray_version "$1" ;;   # 设置 Xray 版本
     --resolve-version) handler_xray_version "$1" 'n' ;; # 仅解析 Xray 版本
-    --purge) handler_purge ;;                 # 卸载 Xray
+    --purge)
+        runtime_guard_acquire_lock || return 1
+        SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        handler_purge
+        ;;
     --nginx-install)
         reject_nginx_action_in_cdn_direct_mode || return 1
         handler_nginx_install
@@ -7976,7 +8121,8 @@ function main() {
         fi
         ;;
     --cleanup-cdn-down) handler_cleanup_stale_cdn_down "$@" ;;
-    --recover-runtime) handler_recover_runtime_services ;; # 按当前运行配置恢复服务
+    --release-managed-nginx) handler_nginx_stop ;;
+    --recover-runtime) handler_recover_runtime_services "$@" ;; # 按当前运行配置恢复服务
     --deploy-acme-certificate) handler_deploy_acme_certificate "$@" ;;
     --restore-certificate-hooks) handler_restore_certificate_renewal_hooks ;;
     --script-config)
@@ -8016,14 +8162,7 @@ function main() {
             log_error "$(t ".${CUR_FILE}.cdn_direct.use_reconfigure")" >&2
             return 1
         fi
-        handler_change_domain "$1" || return 1 # 处理域名配置
-        handler_xray_config || return 1         # 更新 Xray 配置
-        handler_restart || return 1             # 重启 Xray
-        handler_restore_certificate_renewal_hooks || return 1
-        if ! [[ "${CONFIG_DATA['only-change-domain'],,}" == "y" ]]; then
-            # 还原 Web 服务
-            handler_web "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.web')" || return 1
-        fi
+        handler_change_domain "$1" y y apply
         ;;                                      # 更改域名
     --renew-certificate) handler_renew_ssl ;;   # 强制证书续签
     --web) handler_web "$1" ;;                  # 配置 Web 服务
@@ -8051,7 +8190,7 @@ function main() {
         ;;                        # 修改 Xray 端口
     --start) handler_start ;;     # 启动 Xray
     --stop) handler_stop ;;       # 停止 Xray
-    --restart) handler_restart ;; # 重启 Xray
+    --restart) handler_restart "$@" ;; # 重启 Xray
     esac
 }
 

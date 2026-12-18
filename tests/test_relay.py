@@ -103,6 +103,19 @@ class RelayTests(unittest.TestCase):
                                    TEST_STATE=state)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_overlap_blocks_before_warp_in_every_relay_mode_and_input_order(self):
+        for mode in ("off", "domains", "all"):
+            for order in (("warp", "block"), ("block", "warp")):
+                with self.subTest(mode=mode, order=order):
+                    runtime = json.loads((ROOT / "config/xray/Vision.json").read_text())
+                    runtime["routing"]["rules"] += [
+                        {"ruleTag": f"custom-{out}", "domain": ["domain:example.com"], "outboundTag": out}
+                        for out in order
+                    ]
+                    rules = self.apply(runtime, relay_state(mode), twice=True)["routing"]["rules"]
+                    self.assertEqual([r["ruleTag"] for r in rules if r.get("ruleTag", "").startswith("custom-")],
+                                     ["custom-block", "custom-warp"])
+
     def test_all_mode_preserves_special_and_block_priority_and_direct_default(self):
         runtime = json.loads((ROOT / "config/xray/Vision.json").read_text())
         # Deliberately put a user block after WARP; relay must still respect it.

@@ -27,6 +27,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 # 引入公共库
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
+source "${PROJECT_ROOT}/lib/nginx.sh"
 
 # 定义配置文件和相关目录/脚本的路径
 readonly SCRIPT_CONFIG_DIR="${HOME}/.xray-script"
@@ -131,6 +132,12 @@ function nginx_artifact_relative_path_is_safe() {
     case "${relative_path}" in
     modules-enabled/stream.conf)
         return 0
+        ;;
+    certs/*/fullchain.pem | certs/*/privkey.pem)
+        domain="${relative_path#certs/}"
+        domain="${domain%/*}"
+        [[ ! -L "${NGINX_CONFIG_DIR}/certs" && ! -L "${NGINX_CONFIG_DIR}/certs/${domain}" ]] &&
+            valid_domain_filename "${domain}"
         ;;
     sites-available/*.conf)
         domain="${relative_path#sites-available/}"
@@ -318,6 +325,8 @@ function cleanup_nginx_artifact_journal() {
         "${journal_dir}/root/sites-available" \
         "${journal_dir}/root/sites-enabled" \
         "${journal_dir}/root/modules-enabled" \
+        "${journal_dir}"/root/certs/* \
+        "${journal_dir}/root/certs" \
         "${journal_dir}/root"; do
         if [[ -L "${directory}" ]]; then
             return 1
@@ -354,7 +363,9 @@ function create_nginx_artifact_journal() {
         if ! snapshot_nginx_artifact_entry \
                 "${journal_dir}" "sites-available/${domain}.conf" ||
             ! snapshot_nginx_artifact_entry \
-                "${journal_dir}" "sites-enabled/${domain}.conf"; then
+                "${journal_dir}" "sites-enabled/${domain}.conf" ||
+            ! snapshot_nginx_artifact_entry "${journal_dir}" "certs/${domain}/fullchain.pem" ||
+            ! snapshot_nginx_artifact_entry "${journal_dir}" "certs/${domain}/privkey.pem"; then
             cleanup_nginx_artifact_journal "${journal_dir}" >/dev/null 2>&1 || true
             return 1
         fi
@@ -365,6 +376,26 @@ function create_nginx_artifact_journal() {
         return 1
     fi
     printf '%s\n' "${journal_dir}"
+}
+
+# Use the original roles, before --script-config overwrote the hostnames.
+# Only remove owned links covered by the outer journal. A changed upstream
+# must not share the old listener's reuseport/proxy_protocol options.
+function stage_nginx_site_transition() {
+    local previous="$1" candidate="$2" old_domains new_domains domain
+    old_domains="$(collect_nginx_artifact_domains "${previous}")" || return 1
+    new_domains="$(jq -r '
+        (.xray.tag | ascii_downcase) as $tag |
+        if $tag == "sni" then [.nginx.domain,.nginx.cdn]
+        elif $tag == "cdn" and .xray.cdnBackend != "xray" then [.nginx.cdn,.nginx.cdnDown]
+        else [] end | .[] | select(type == "string" and length > 0)
+    ' "${candidate}")" || return 1
+    while IFS= read -r domain; do
+        [[ -n "${domain}" ]] || continue
+        if ! grep -Fxq -- "${domain}" <<<"${new_domains}" && nginx_site_is_managed "${domain}"; then
+            rm -f -- "${NGINX_CONFIG_DIR}/sites-enabled/${domain}.conf" || return 1
+        fi
+    done <<<"${old_domains}"
 }
 
 function read_protocol_crontab() {
@@ -474,6 +505,7 @@ function rollback_protocol_install() {
     local cron_snapshot="${3:-}"
     local cron_snapshot_state="${4:-unavailable}"
     local nginx_artifact_journal="${5:-}"
+    local transition="${6:-}"
     local rollback_status=0
     local nginx_artifacts_restored=1
     local first_install_runtime_retained=0
@@ -541,8 +573,12 @@ function rollback_protocol_install() {
         rollback_status=1
     fi
     if [[ -n "${runtime_snapshot}" ]]; then
-        exec_handler '--recover-runtime' >/dev/null 2>&1 ||
+        if ! exec_handler '--recover-runtime' "${transition}" >/dev/null; then
             rollback_status=1
+            script_snapshot_restored=0
+            runtime_snapshot_restored=0
+            nginx_artifacts_restored=0
+        fi
     elif [[ -e "${XRAY_RUNTIME_CONFIG_PATH}" ]]; then
         # A first installation has no runtime snapshot to restore. Stop any
         # process that may have loaded the failed config, then remove only the
@@ -554,6 +590,12 @@ function rollback_protocol_install() {
             rollback_status=1
             first_install_runtime_retained=1
         fi
+    fi
+    if [[ -z "${runtime_snapshot}" && "${transition}" == from-nginx ]] &&
+        ! exec_handler '--release-managed-nginx'; then
+        rollback_status=1
+        nginx_artifacts_restored=0
+        script_snapshot_restored=0
     fi
     if [[ -n "${cron_snapshot}" && "${cron_snapshot_state}" != 'unavailable' ]]; then
         if ! restore_managed_hy2_ip_cron "${cron_snapshot}" "${cron_snapshot_state}"; then
@@ -596,13 +638,14 @@ function install_protocol() (
     local cron_snapshot='' cron_snapshot_state='unavailable' cron_current=''
     local nginx_artifact_journal=''
     local install_lock_fd=''
+    local rollback_transition='' previous_stack='' old_tag old_backend
 
     function rollback_current_protocol_install() {
         txn_begin_rollback || return 0
         rollback_protocol_install \
             "${script_snapshot}" "${runtime_snapshot}" \
             "${cron_snapshot}" "${cron_snapshot_state}" \
-            "${nginx_artifact_journal}"
+            "${nginx_artifact_journal}" "${rollback_transition}"
     }
 
     function finish_protocol_install_transaction() {
@@ -693,6 +736,9 @@ function install_protocol() (
         cron_current=''
     fi
 
+    old_tag="$(jq -r '.xray.tag // ""' "${script_snapshot}")" || return 1
+    old_backend="$(jq -r '.xray.cdnBackend // ""' "${script_snapshot}")" || return 1
+    protocol_uses_nginx "${old_tag}" "${old_backend}" && previous_stack=from-nginx
     txn_mark_mutation
     if ! exec_handler '--script-config' "${config_tag}"; then
         return 1
@@ -729,13 +775,18 @@ function install_protocol() (
         if ! exec_handler '--nginx-install'; then
             return 1
         fi
+        rollback_transition=from-nginx
+        stage_nginx_site_transition "${script_snapshot}" "${SCRIPT_CONFIG_PATH}" || return 1
     fi
 
     if ! exec_handler '--xray-config' "${web}"; then
         return 1
     fi
-    if ! exec_handler '--restart'; then
+    if ! exec_handler '--restart' "${previous_stack}"; then
         return 1
+    fi
+    if [[ "${previous_stack}" == from-nginx && -z "${rollback_transition}" ]] && nginx_layout_matches owned; then
+        stage_nginx_site_transition "${script_snapshot}" "${SCRIPT_CONFIG_PATH}" || return 1
     fi
     if ! exec_handler '--restore-certificate-hooks'; then
         return 1

@@ -374,6 +374,21 @@ INSTALLER
             assert subprocess.run([str(shim), "is-active", "xray"]).returncode != 0
             assert json.loads(config.read_text())["xray"]["version"] == ""
             print("PASS confirmed script uninstall removes core, units, geodata, config and logs", flush=True)
+            # A purge has no managed runtime left. Reinstall via the guarded
+            # entry point, and check that subsequent accidental loss still fails.
+            assert json.loads(config.read_text())["xray"] == json.loads((ROOT / "config.json").read_text())["xray"]
+            run(f"main --install {shlex.quote(latest_version)} y y <<<n", changes=latest_env)
+            assert version(BINARY) == latest_version
+            state = json.loads(config.read_text())
+            state["xray"].update(tag="ss2022", port=14443, ss2022Key=base64.b64encode(os.urandom(32)).decode())
+            config.write_text(json.dumps(state))
+            run("handler_xray_config 1 && handler_restart")
+            listening()
+            proxy_transfer(work, lambda: run("handler_restart"))
+            RUNTIME.unlink()
+            out = run(f"main --install {shlex.quote(latest_version)} y y <<<n", changes=latest_env, success=False)
+            assert "previously managed runtime JSON is missing" in out
+            print("PASS reinstall after purge, encrypted transfer and missing-runtime protection", flush=True)
         finally:
             subprocess.run([str(shim), "stop", "xray"], check=False)
 

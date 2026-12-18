@@ -542,11 +542,17 @@ function get_xhttp_share_link() {
 # =============================================================================
 function get_cdn_share_link() {
     local cdn_down xhttp_mode down_obfs_json
+    reset_share_state
     CLIENT_CONFIG[security]="tls"
     CLIENT_CONFIG[server_name]="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')"
     CLIENT_CONFIG[remote_host]="${CLIENT_CONFIG[server_name]}"
     CLIENT_CONFIG[host]="${CLIENT_CONFIG[server_name]}"
     cdn_down="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
+    # A legacy split configuration can still export the single usable link.
+    if [[ -n "${cdn_down}" && "${CLIENT_CONFIG[mode]:-auto}" == 'stream-one' ]]; then
+        log_warn "$(t ".${CUR_FILE}.stream_one_single")" >&2
+        cdn_down=''
+    fi
     CLIENT_CONFIG[cdn_down]="${cdn_down}"
     require_client_fields 'CDN' uuid remote_host port server_name path || return 1
 
@@ -562,7 +568,7 @@ function get_cdn_share_link() {
             --arg address "${cdn_down}" \
             --arg path "${CLIENT_CONFIG[path]}" \
             --arg mode "${xhttp_mode}" \
-            --argjson obfs "${down_obfs_json:-{}}" '
+            --argjson obfs "${down_obfs_json}" '
             {
                 downloadSettings: {
                     address: $address,
@@ -847,7 +853,7 @@ function show_config() {
         # 使用 jq 格式化输出额外配置的 JSON
         echo "${XHTTP_EXTRA}" | jq -r '.'
         if [[ "${CLIENT_CONFIG[protocol_tag]:-${CLIENT_CONFIG[tag]}}" =~ ^[Cc][Dd][Nn]$ &&
-            "${CLIENT_CONFIG[mode]:-auto}" =~ ^(auto|stream-one)$ &&
+            "${CLIENT_CONFIG[mode]:-auto}" == auto &&
             -n "${CLIENT_CONFIG[cdn_down]:-}" ]]; then
             echo -e "${YELLOW}$(t ".${CUR_FILE}.cdn_split_mode_tip")${NC}"
         fi
@@ -917,38 +923,26 @@ function show_sni_config() {
     # 显示第二个配置
     show_config
 
-    # 重新获取第二个 inbound (index 2) 的通用配置
-    get_common_config 2 "${origin_host}" || return 1
-    # 设置第三个配置的标签为 'sni_tls_down'
-    CLIENT_CONFIG[tag]='sni_tls_down'
-    # 生成 TLS 下行的额外配置
-    get_tls_down_json || return 1
-    # 生成 SNI TLS Down 分享链接
-    get_sni_tls_down_share_link || return 1
-    # 显示第三个配置
-    show_config
+    # Xray rejects downloadSettings in stream-one mode.
+    if [[ "${CLIENT_CONFIG[mode]:-auto}" != stream-one ]]; then
+        get_common_config 2 "${origin_host}" || return 1
+        CLIENT_CONFIG[tag]='sni_tls_down'
+        get_tls_down_json || return 1
+        get_sni_tls_down_share_link || return 1
+        show_config
+    fi
 
-    # 重新获取第二个 inbound (index 2) 的通用配置
     get_common_config 2 "${origin_host}" || return 1
-    # 设置第四个配置的标签为 'sni_xhttp_cdn'
+    reset_share_state
     CLIENT_CONFIG[tag]='sni_xhttp_cdn'
-    # 清空额外配置
-    XHTTP_EXTRA=""
-    XHTTP_EXTRA_ENCODED=""
-    # 生成 SNI TLS 分享链接
     get_sni_tls_share_link || return 1
-    # 显示第四个配置
     show_config
 
-    # 重新获取第二个 inbound (index 2) 的通用配置
+    [[ "${CLIENT_CONFIG[mode]:-auto}" != stream-one ]] || return 0
     get_common_config 2 "${origin_host}" || return 1
-    # 设置第五个配置的标签为 'sni_reality_down'
     CLIENT_CONFIG[tag]='sni_reality_down'
-    # 生成 Reality 下行的额外配置
     get_reality_down_json || return 1
-    # 生成 SNI Reality Down 分享链接
     get_sni_reality_down_share_link || return 1
-    # 输出第五个客户端配置。
     show_config
 }
 
