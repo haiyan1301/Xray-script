@@ -2,9 +2,9 @@
 
 # Xray 管理脚本 :sparkles:
 
-* 一个纯 Shell 编写的 Xray 管理脚本
+* 基于 Bash、jq 和 Python 3 的 Xray 管理脚本
 * 可选配置:
-  * mKCP (VLESS-mKCP-seed)
+  * [加密 mKCP（seed 或 XDNS）](#加密-mkcp-与-xdns)
   * Vision (VLESS-Vision-REALITY)
   * XHTTP (VLESS-XHTTP-REALITY)
   * trojan (Trojan-XHTTP-REALITY)
@@ -14,7 +14,7 @@
   * CDN 独立模式 (VLESS-XHTTP-TLS，不包含 REALITY)
   * SNI (包含 Vision_REALITY、XHTTP_REALITY、XHTTP_TLS)
   * 多节点组合配置
-* 支持 VLESS Encryption（VLESS enc，ML-KEM-768 后量子密钥封装）可选启用
+* mKCP 强制使用 VLESS Encryption（ML-KEM-768），其他支持该功能的协议可选启用
 * REALITY 支持可选的 ML-DSA-65 后量子签名验证
 * CDN 与 SNI 是两个独立安装模式：CDN 只部署 XHTTP over TLS，并可选择 Nginx 或 Xray 直接 TLS 低资源后端；SNI 才启用 REALITY 与 SNI 分流
 * HY2 支持域名证书、短期 IP 证书和自定义证书，自定义证书会校验私钥及 SAN/CN
@@ -36,7 +36,7 @@
   * 支持多个不重叠的 IPv4 私网网段和 Linux 本机/网关模式
   * 为每个地点生成独立凭据、受限路由和可部署的 systemd 配置包
 * xray 端口默认与自填:
-  * VLESS-mKCP: 随机生成
+  * 普通 mKCP 留空时随机生成，XDNS 固定使用 UDP 53
   * ALL-REALITY: 443
 * UUID 默认与自填:
   * 随机生成
@@ -61,7 +61,7 @@
 ## 最新功能与流程调整
 
 * Vision 安装会在下载和安装 Xray 前一次性收集路由/屏蔽选项、端口、UUID、目标、Short ID、VLESS Encryption、ML-DSA-65，以及首次安装时的 GitHub 加速选择；安装后阶段只消费已保存配置，不会再次读取输入。
-* 多节点模式已完整支持中英文菜单和提示。VLESS Encryption 在第一个适用的 VLESS 节点处询问一次，ML-DSA-65 在第一个 REALITY 节点处询问一次；纯 HY2 配置不会显示无关的 VLESS Encryption 选项。
+* 多节点模式已完整支持中英文菜单和提示。mKCP 始终加密，其他 VLESS 节点在首次可选时询问一次加密偏好，ML-DSA-65 在第一个 REALITY 节点处询问一次；纯 HY2 配置不会显示无关的 VLESS Encryption 选项。
 * VLESS Encryption 参数按实际入站生成。带 `fallbacks` 的公共 Vision 入站保持 `decryption: "none"`，分享链接不会错误携带 `encryption`；可用的 VLESS 入站仍会生成对应参数。
 * ML-DSA-65 选择会写入脚本配置。已存在的完整密钥对会直接复用，服务端 Seed 不输出到安装日志，客户端 Verify 会加入 REALITY 分享链接。
 * GitHub 加速选择会持久化供 Xray 下载阶段使用；独立执行安装命令且没有保存选择时，仍会提供交互式兜底询问。
@@ -97,6 +97,26 @@
 20. v2026.11.15 新增出站中转：粘贴分享链接自动导入独立协议节点，支持全流量/域名策略、TCP/UDP 测试与事务回滚；发现运行 JSON 的手工出站或路由变化时停止覆盖。详见 [中转说明](docs/relay.md)。
 21. v2026.12.17 修复 WARP 重置和分流、Nginx 站点切换与回滚、上下行分享链接，以及卸载后无法重装的问题。
 
+## 加密 mKCP 与 XDNS
+
+从菜单选择 mKCP 或运行 `bash "$HOME/Xray-script.sh" --mkcp`。在多节点中也可选择 mKCP。直接回车保留普通 seed 模式，输入 `y` 启用 XDNS。两种模式都要求生成完整的 VLESS 加密密钥对，明文节点请重新创建。
+
+1. 先给 `ns.example.com` 添加 A 或 AAAA 记录，指向本机公网 IP，关闭 CDN 代理。
+2. 给 `t.example.com` 添加 NS 记录，目标填 `ns.example.com`。该 NS 主机必须位于委派子域之外。确保云防火墙允许入站 UDP 53，主机上的其他 DNS 服务未占用此端口。
+3. 在脚本里填 `t.example.com`。脚本用 `dig` 向上级权威服务器查询该子域的委派，并核对 NS 主机的地址。无法确认本机公网 IP、委派缺失或地址不匹配时，配置会中止。无需给 `t.example.com` 本身添加 A 记录。匹配到 AAAA 记录时，脚本会使用 IPv6 监听并在客户端配置中填写本机公网 IPv6。
+4. 输入客户端使用的递归解析器，例如 `1.1.1.1,8.8.8.8` 或 `https://dns.google/dns-query`。脚本自动生成 UUID，每台服务器只能配置一个 XDNS 监听。脚本不会修改系统 DNS。
+
+**版本风险**　脚本沿用正式版安装流程。内核须支持 [XDNS 的 `names` 和 `addrs` 字段](https://github.com/XTLS/Xray-core/blob/8822721443495f2e03a5eb468924d522b87d6b7d/infra/conf/transport_finalmask.go#L864-L965)。v26.10.21 和 v26.11.9 都缺少 [服务端崩溃修复 #7507](https://github.com/XTLS/Xray-core/pull/7507)。建议使用包含该修复的版本。遇到受影响的版本，默认取消，只有明确输入大写 `YES` 才继续。脚本会实际探测 `alphabet` 支持情况。使用 `tcp://` 解析器的客户端还应包含 [TCP 修复 #7354](https://github.com/XTLS/Xray-core/pull/7354)。
+
+使用支持 [`fm` 参数的 v2rayN](https://github.com/2dust/v2rayN/blob/c7d410653685b9a656335ac69690d40bf219d141/v2rayN/ServiceLib/Handler/Fmt/BaseFmt.cs#L79-L85) 导入 `vless://` 链接。`security=none` 表示传输层没有 TLS，`encryption` 携带 VLESS 加密参数。也可使用安装或查看节点时显示的客户端 JSON，或在服务器上单独导出。
+
+```sh
+umask 077
+bash "$HOME/Xray-script.sh" --xdns-json > "$HOME/xdns-client.json"
+```
+
+妥善保管链接和 JSON。把 JSON 安全传到客户端后，可用 `xray run -c xdns-client.json` 启动，本机 SOCKS5 地址为 `127.0.0.1:10808`。若使用旧版启动脚本，可执行安装目录下的 `bash core/share.sh --xdns-json`。
+
 ## 分享链接
 
 基于[VMessAEAD / VLESS 分享链接标准提案](https://github.com/XTLS/Xray-core/discussions/716)与[v2rayN](https://github.com/2dust/v2rayN)实现，如果其他客户端无法正常使用，请自行根据分享链接进行修改。
@@ -131,8 +151,6 @@ SNI 配置中，CDN 的分享链接 Alpn 默认为 H2，如有 H3 需求，请�
 ## 如何使用
 
 v2026.10.28 修复 `bash: unknown option -- -`：当前 Xray 官方安装器已移除 `-u` 参数。安装器固定到提交并校验 SHA-256，安装失败或版本不符时保留原版本记录并恢复内核备份。更新管理脚本后，重新选择“安装或重装节点”即可。
-
-mKCP 与包含 mKCP 的多节点配置同步适配 Xray v26.10.21 的 `mkcp-legacy` / `settings.value` 格式，分享链接继续读取新旧配置的 seed。
 
 此版本还修复了下载失败未正确中止、Nginx 命令字符串被二次解释的问题，收紧 Xray 配置文件权限，并保留 Nginx 编译器安全保护。新建 Cloudreve 的 Web 端口仅绑定本机 `127.0.0.1:5212`，通过 Nginx 提供访问；已有容器配置需自行调整才会改变端口绑定。
 
@@ -174,20 +192,6 @@ mKCP 与包含 mKCP 的多节点配置同步适配 Xray v26.10.21 的 `mkcp-lega
   ```sh
   wget -O "${HOME}/Xray-script.sh" https://raw.githubusercontent.com/haiyan1301/Xray-script/main/install.sh && bash "${HOME}/Xray-script.sh"
   ```
-
-开发验证：`python3 -m unittest discover -s tests -v`。回归测试使用临时目录和模拟安装器，不修改系统服务，也不需要 root 或网络。
-
-实际内核验证（需要网络下载官方内核和校验摘要）：
-
-```sh
-python3 tests/download_core.py --version v26.10.21 --output /tmp/xray-audit-core
-python3 tests/check_core_configs.py --xray /tmp/xray-audit-core/xray
-python3 tests/check_relay_data_plane.py --xray /tmp/xray-audit-core/xray
-```
-
-该检查覆盖所有单节点模式、CDN 两种后端、多节点和可选加密参数，使用 `xray run -test` 校验。加上 `--smoke` 会在临时目录启动真实内核、检查监听并清理进程；需要本机端口资源，不修改系统服务。
-
-云端隔离安装、升级、失败回滚与卸载验证及本轮审查范围见 [AUDIT.md](AUDIT.md)。真实证书签发、CDN 回源和跨主机组网仍需在自己的域名及网络环境中验收。
 
 ## 脚本界面
 

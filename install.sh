@@ -42,7 +42,7 @@ readonly SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_DIR}/config.json"
 # GitHub 仓库设置
 readonly SCRIPT_REPO_OWNER="haiyan1301"
 readonly SCRIPT_REPO_NAME="Xray-script"
-readonly SCRIPT_VERSION="v2026.12.17"
+readonly SCRIPT_VERSION="v2026.12.19"
 
 # --- 引入公共库 ---
 # install.sh 可能在项目下载之前运行，因此需要内联后备函数
@@ -166,7 +166,8 @@ function show_help() {
   --fallback     安装 Vision 回落 XHTTP
   --hy2          安装 Hysteria2
   --ss2022       安装 Shadowsocks 2022
-  --mkcp         安装 mKCP
+  --mkcp         安装加密 mKCP（seed 或 XDNS）
+  --xdns-json    仅导出已配置的 XDNS 客户端 JSON
   --cdn          安装 CDN 独立模式
   --sni          安装 SNI 复合模式
   --multi        安装多节点组合配置
@@ -199,7 +200,7 @@ EOF
 function parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-        --vision | --xhttp | --trojan | --fallback | --hy2 | --ss2022 | --mkcp | --cdn | --sni | --multi | --lan)
+        --vision | --xhttp | --trojan | --fallback | --hy2 | --ss2022 | --mkcp | --cdn | --sni | --multi | --lan | --xdns-json)
             QUICK_INSTALL="$1"
             ;;
         --lang=*)
@@ -582,6 +583,8 @@ function validate_xray_script_archive() {
         'lib/transaction.sh'
         'lib/nginx.sh'
         'lib/protocols.sh'
+        'lib/mkcp.sh'
+        'lib/xdns.py'
         'lib/relay.sh'
         'lib/relay-menu.sh'
         'lib/relay-probe.py'
@@ -650,7 +653,7 @@ function validate_xray_script_archive() {
 
     # Parse production Python helpers without executing archive code or
     # creating bytecode. Test programs can require newer Python than runtime.
-    for relative_path in 'lib/relay-links.py' 'lib/relay-probe.py'; do
+    for relative_path in 'lib/relay-links.py' 'lib/relay-probe.py' 'lib/xdns.py'; do
         python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), filename=sys.argv[1])' \
             "${archive_root}/${relative_path}" >/dev/null 2>&1 || return 1
     done
@@ -944,6 +947,19 @@ function main() {
 
     # 检查是否以 root 权限运行
     [[ $EUID -ne 0 ]] && _error "${I18N_DATA['root']}"
+
+    # A redirected client export must not install packages, update the script,
+    # change state or mix terminal messages into the JSON.
+    if [[ "${QUICK_INSTALL}" == --xdns-json ]]; then
+        local saved_root export_root
+        saved_root="$(jq -r '.path // ""' "${SCRIPT_CONFIG_PATH}")" || return 1
+        export_root="$(choose_project_root "${PROJECT_ROOT}" "${saved_root}")" || return 1
+        if [[ ! -r "${export_root}/lib/xdns.py" || ! -r "${export_root}/core/share.sh" ]]; then
+            _error "${I18N_DATA['failed']}: ${export_root}/core/share.sh"
+        fi
+        bash "${export_root}/core/share.sh" --xdns-json
+        return $?
+    fi
 
     # 检查操作系统
     check_os

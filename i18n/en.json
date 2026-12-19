@@ -87,7 +87,7 @@
       "option4": "Vision fallback to XHTTP (shared port)",
       "option5": "Hysteria2 (HY2 / QUIC)",
       "option6": "Shadowsocks 2022 (TCP + UDP)",
-      "option7": "VLESS + mKCP + seed",
+      "option7": "VLESS + mKCP (seed / XDNS)",
       "option8": "CDN only (XHTTP over TLS)",
       "option9": "SNI composite (REALITY + CDN)",
       "option10": "Multi-node Composite",
@@ -247,11 +247,29 @@
     "port": {
       "fixed": "This mode uses a fixed entry point or per-node ports and cannot be changed here"
     },
+    "xdns": {
+      "prompt": "mKCP requires VLESS Encryption. Enable XDNS on UDP 53? [y/N] ",
+      "invalid_choice": "Enter y or n.",
+      "busy": "Cannot bind UDP 53. Check DNS services and other nodes. The script will leave running services alone.",
+      "domain": "Enter the delegated XDNS subdomain (for example, t.example.com)",
+      "bad_domain": "Invalid or overly long subdomain. Use an ASCII or Punycode domain.",
+      "checking": "Checking the parent NS delegation and this server’s public IP…",
+      "no_delegation": "Could not verify delegation. Delegate the subdomain to an NS host outside it with an A or AAAA record pointing directly to this server’s public IP. Check public IP detection and outbound DNS, then retry.",
+      "resolvers": "Enter client DNS resolvers, for example 1.1.1.1. Separate multiple entries with commas.",
+      "bad_resolver": "Enter 1 to 8 distinct IPs, hostnames, udp://, tcp:// or https:// resolver addresses.",
+      "tcp_warning": "TCP resolvers require a client core with XTLS/Xray-core#7354. Use UDP or DoH with older clients.",
+      "unsupported": "Unable to verify support for the current XDNS domain and resolver format. Use a compatible Xray build (v26.10.21 or later).",
+      "risk": "may lack the XDNS server crash fix (XTLS/Xray-core#7507). Exposing UDP 53 could interrupt the entire Xray service. The default is to cancel.",
+      "accept": "Type YES to accept the risk for this version. Any other response cancels.",
+      "keys_required": "mKCP requires a complete VLESS Encryption key pair. Plaintext nodes are retired. Recreate the node.",
+      "fixed": "XDNS always listens on UDP 53.",
+      "invalid_state": "Missing XDNS node or inconsistent saved and runtime settings."
+    },
     "vless_enc": {
       "prompt": "Enable VLESS enc (ML-KEM-768 Post-Quantum) [y/N]: ",
       "running": "Running xray vlessenc to generate config...",
-      "fail": "xray vlessenc failed or xray not installed, skipping VLESS enc",
-      "parse_fail": "Failed to parse vlessenc output, skipping VLESS enc"
+      "fail": "xray vlessenc failed. Configuration generation stopped.",
+      "parse_fail": "xray vlessenc returned an incomplete key pair. Configuration generation stopped."
     },
     "warp": {
       "status": "WARP PROXY is disabled, unable to add WARP routing",
@@ -542,6 +560,8 @@
     }
   },
   "share": {
+    "xdns_json": "XDNS client JSON (contains credentials, keep private)",
+    "qr_failed": "Could not generate a QR code. Copy the link instead.",
     "client": "Client Configuration",
     "extra": "XHTTP Extra Config",
     "link": "Share Link",

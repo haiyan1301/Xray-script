@@ -13,6 +13,13 @@ COMMIT_MSG.txt
 # ========================
 __pycache__/
 .pytest_cache/
+/tests/
+/test/
+/test_*.py
+/test_*.sh
+/test-*.sh
+/audit_*/
+/AUDIT.md
 # 临时调试脚本（本地跑验证时生成，不入库）
 **/.tmp_*.sh
 
