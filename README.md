@@ -103,7 +103,7 @@
 
 1. 先给 `ns.example.com` 添加 A 或 AAAA 记录，指向本机公网 IP，关闭 CDN 代理。
 2. 给 `t.example.com` 添加 NS 记录，目标填 `ns.example.com`。该 NS 主机必须位于委派子域之外。确保云防火墙允许入站 UDP 53，主机上的其他 DNS 服务未占用此端口。
-3. 在脚本里填 `t.example.com`。脚本用 `dig` 向上级权威服务器查询该子域的委派，并核对 NS 主机的地址。无法确认本机公网 IP、委派缺失或地址不匹配时，配置会中止。无需给 `t.example.com` 本身添加 A 记录。
+3. 在脚本里填 `t.example.com`。脚本用 `dig` 向上级权威服务器查询该子域的委派，并核对 NS 主机的地址。无法确认本机公网 IP、委派缺失或地址不匹配时，配置会中止。无需给 `t.example.com` 本身添加 A 记录。匹配到 AAAA 记录时，脚本会使用 IPv6 监听并在客户端配置中填写本机公网 IPv6。
 4. 输入客户端使用的递归解析器，例如 `1.1.1.1,8.8.8.8` 或 `https://dns.google/dns-query`。脚本自动生成 UUID，每台服务器只能配置一个 XDNS 监听。脚本不会修改系统 DNS。
 
 **版本风险**　脚本沿用正式版安装流程。内核须支持 [XDNS 的 `names` 和 `addrs` 字段](https://github.com/XTLS/Xray-core/blob/8822721443495f2e03a5eb468924d522b87d6b7d/infra/conf/transport_finalmask.go#L864-L965)。v26.10.21 和 v26.11.9 都缺少 [服务端崩溃修复 #7507](https://github.com/XTLS/Xray-core/pull/7507)。建议使用包含该修复的版本。遇到受影响的版本，默认取消，只有明确输入大写 `YES` 才继续。脚本会实际探测 `alphabet` 支持情况。使用 `tcp://` 解析器的客户端还应包含 [TCP 修复 #7354](https://github.com/XTLS/Xray-core/pull/7354)。

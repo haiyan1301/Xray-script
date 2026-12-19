@@ -89,7 +89,7 @@ Select mKCP in the single or multi-node menu, or run `bash "$HOME/Xray-script.sh
 
 1. Point an unproxied A or AAAA record for `ns.example.com` at the server’s public IP.
 2. Delegate `t.example.com` to `ns.example.com` with an NS record. The NS host must be outside the delegated subdomain. Allow inbound UDP 53 in the cloud firewall and make sure local DNS services do not occupy this port.
-3. Enter `t.example.com`. The script uses `dig` to check the parent’s delegation and verify that an NS address matches the server’s public IP. It stops if it cannot confirm this. No A record is required for the tunnel subdomain.
+3. Enter `t.example.com`. The script uses `dig` to check the parent’s delegation and verify that an NS address matches the server’s public IP. It stops if it cannot confirm this. No A record is required for the tunnel subdomain. When an AAAA record matches, the listener and exported client settings use IPv6.
 4. Enter recursive resolvers for the client, for example `1.1.1.1,8.8.8.8` or `https://dns.google/dns-query`. The script generates the UUID and leaves system DNS unchanged. Only one XDNS listener can bind UDP 53.
 
 **Version safety** The installer still uses official releases. Both ends need support for the [`names` and `addrs` format](https://github.com/XTLS/Xray-core/blob/8822721443495f2e03a5eb468924d522b87d6b7d/infra/conf/transport_finalmask.go#L864-L965). Prefer a release containing [the server crash fix](https://github.com/XTLS/Xray-core/pull/7507). v26.10.21 and v26.11.9 lack the fix. The script cancels on affected versions unless you type `YES`. It probes for `alphabet` support automatically. For `tcp://` resolvers the client should also include [the TCP fix](https://github.com/XTLS/Xray-core/pull/7354).

@@ -190,6 +190,13 @@ function get_common_config() {
     else
         resolve_public_host || return 1
         CLIENT_CONFIG[remote_host]="${PUBLIC_HOST_CACHE}"
+        # The public IP cache normally prefers IPv4. An AAAA delegation
+        # needs the IPv6 endpoint even when this machine also has IPv4.
+        if jq -e --argjson i "${inbound_index}" '
+            .inbounds[$i] | .listen == "::" and .streamSettings.finalmask.udp[0].type == "xdns"
+        ' <<<"${XRAY_CONFIG}" >/dev/null; then
+            CLIENT_CONFIG[remote_host]="${PUBLIC_IPV6}"
+        fi
     fi
     # 优先使用当前 inbound 的真实监听端口；无端口的内部监听回退到脚本主端口
     inbound_port="$(echo "${XRAY_CONFIG}" | jq -r --argjson i "${inbound_index}" '.inbounds[$i].port? // empty')"
@@ -522,7 +529,8 @@ function build_xdns_client() {
     if ! jq -e --argjson i "${CLIENT_CONFIG[inbound_index]}" --argjson node "${node}" \
             --argjson expected "${streams}" '
         .inbounds[$i] | .port == 53 and .protocol == "vless" and
-        .settings.clients[0].id == $node.uuid and .streamSettings == $expected.server
+        .settings.clients[0].id == $node.uuid and .listen == $expected.listen and
+        .streamSettings == $expected.server
     ' <<<"${XRAY_CONFIG}" >/dev/null; then
         return 1
     fi

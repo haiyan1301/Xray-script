@@ -21,7 +21,7 @@ function xdns_tool() {
 }
 
 function read_mkcp_transport() {
-    local answer domain addresses pid=0
+    local answer domain family addresses pid=0
     unset 'CONFIG_DATA[xdns]'
     log_config "$(t '.handler.xdns.prompt')" >&2
     answer="$(read_line_or_abort)" || return 1
@@ -52,13 +52,14 @@ function read_mkcp_transport() {
     fi
     log_config "$(t '.handler.xdns.checking')" >&2
     if ! probe_public_ip ||
-        ! xdns_tool delegation "${domain}" "${PUBLIC_IPV4}" "${PUBLIC_IPV6}"; then
+        ! family="$(xdns_tool delegation "${domain}" "${PUBLIC_IPV4}" "${PUBLIC_IPV6}")" ||
+        [[ "${family}" != 4 && "${family}" != 6 ]]; then
         log_error "$(t '.handler.xdns.no_delegation')" >&2
         return 1
     fi
     log_config "$(t '.handler.xdns.resolvers')" >&2
     addresses="$(read_line_or_abort)" || return 1
-    if ! CONFIG_DATA['xdns']="$(xdns_tool options "${domain}" "${addresses}")"; then
+    if ! CONFIG_DATA['xdns']="$(xdns_tool options "${domain}" "${addresses}" "${family}")"; then
         log_error "$(t '.handler.xdns.bad_resolver')" >&2
         return 1
     fi
@@ -126,7 +127,7 @@ function prepare_xdns_runtime() {
     ' <<<"${SCRIPT_CONFIG}")" || return 1
 }
 
-function mkcp_stream() {
+function mkcp_inbound_settings() {
     local node="$1" data
     if jq -e '.xdns != null' <<<"${node}" >/dev/null; then
         if ! data="$(jq -ce 'select(.port == 53 and (.kcp // "") == "") | .xdns' <<<"${node}")" ||
@@ -134,11 +135,11 @@ function mkcp_stream() {
             log_error "$(t '.handler.xdns.invalid_state')" >&2
             return 1
         fi
-        jq -ce '.server' <<<"${data}"
+        jq -ce '{listen, streamSettings: .server}' <<<"${data}"
     else
         local seed
         seed="$(jq -er '.kcp | select(type == "string" and length > 0)' <<<"${node}")" || return 1
-        jq -ce --arg seed "${seed}" '.inbounds[1].streamSettings |
-            .finalmask.udp[0].settings.value = $seed' "${SCRIPT_XRAY_DIR}/mKCP.json"
+        jq -ce --arg seed "${seed}" '.inbounds[1] | {listen, streamSettings} |
+            .streamSettings.finalmask.udp[0].settings.value = $seed' "${SCRIPT_XRAY_DIR}/mKCP.json"
     fi
 }

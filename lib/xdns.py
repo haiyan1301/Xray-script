@@ -110,7 +110,7 @@ def check_delegation(domain, expected):
                     for rr, family in (("A", 4), ("AAAA", 6)):
                         if any(ip.version == family for ip in local) and local.intersection(
                                 dns_records(ns, rr, deadline)):
-                            return
+                            return family
     raise ValueError("Missing delegation or mismatched server IP")
 
 
@@ -151,6 +151,8 @@ def options(domain, addresses):
 
 def streams(state):
     cfg = options(state["domain"], state["resolvers"])
+    family = state.get("ipVersion", 4)
+    require(family in (4, 6))
     domain = {"names": [cfg["domain"]], "types": [16], "edns0": 1232}
     if "alphabet" in state:
         require(state["alphabet"] == ALPHABET)
@@ -167,7 +169,8 @@ def streams(state):
         return {"network": "kcp", "kcpSettings": {"mtu": 200, "tti": 200},
                 "finalmask": {"udp": [{"type": "xdns", "settings": settings}]}}
 
-    return {"server": stream({"domains": [domain]}),
+    return {"listen": "::" if family == 6 else "0.0.0.0",
+            "server": stream({"domains": [domain]}),
             "client": stream({"domains": [domain], "resolvers": resolvers})}
 
 
@@ -243,10 +246,12 @@ def main(args):
         print(tunnel_domain(args[1]))
         return
     if command == "delegation":
-        check_delegation(args[1], args[2:])
+        print(check_delegation(args[1], args[2:]))
         return
     if command == "options":
         result = options(args[1], [value.strip() for value in args[2].split(",")])
+        require(args[3] in {"4", "6"})
+        result["ipVersion"] = int(args[3])
     elif command == "streams":
         result = streams(json.load(sys.stdin))
     elif command == "features":

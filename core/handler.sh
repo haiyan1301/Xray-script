@@ -2490,10 +2490,10 @@ function handler_multi_xray_config() {
         case "${node_tag_lower}" in
         mkcp)
             local node_uuid="$(echo "${node}" | jq -r '.uuid')"
-            local stream
-            stream="$(mkcp_stream "${node}")" || return 1
-            node_inbounds="$(jq --arg uuid "${node_uuid}" --argjson stream "${stream}" --arg dec "${VLESS_ENC_DECRYPTION}" '
-                .[0].settings.clients[0].id = $uuid | .[0].settings.decryption = $dec | .[0].streamSettings = $stream
+            local mkcp
+            mkcp="$(mkcp_inbound_settings "${node}")" || return 1
+            node_inbounds="$(jq --arg uuid "${node_uuid}" --argjson mkcp "${mkcp}" --arg dec "${VLESS_ENC_DECRYPTION}" '
+                .[0].settings.clients[0].id = $uuid | .[0].settings.decryption = $dec | .[0] += $mkcp
             ' <<<"${node_inbounds}")" || return 1
             ;;
         vision)
@@ -2891,10 +2891,10 @@ function handler_xray_config() {
     # 根据配置标签更新特定字段 (第二部分)
     case "${CONFIG_TAG,,}" in
     mkcp)
-        local stream
-        stream="$(mkcp_stream "$(jq -c '.xray' <<<"${SCRIPT_CONFIG}")")" || return 1
-        XRAY_CONFIG="$(jq --argjson stream "${stream}" --arg dec "${VLESS_ENC_DECRYPTION}" '
-            .inbounds[1].settings.decryption = $dec | .inbounds[1].streamSettings = $stream
+        local mkcp
+        mkcp="$(mkcp_inbound_settings "$(jq -c '.xray' <<<"${SCRIPT_CONFIG}")")" || return 1
+        XRAY_CONFIG="$(jq --argjson mkcp "${mkcp}" --arg dec "${VLESS_ENC_DECRYPTION}" '
+            .inbounds[1].settings.decryption = $dec | .inbounds[1] += $mkcp
         ' <<<"${XRAY_CONFIG}")" || return 1
         ;;
     vision)
