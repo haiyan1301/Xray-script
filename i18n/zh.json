@@ -87,7 +87,7 @@
       "option4": "Vision 回落 XHTTP（共用端口）",
       "option5": "Hysteria2（HY2 / QUIC）",
       "option6": "Shadowsocks 2022（TCP + UDP）",
-      "option7": "VLESS + mKCP + seed",
+      "option7": "VLESS + mKCP (seed / XDNS)",
       "option8": "CDN 独立模式（XHTTP over TLS）",
       "option9": "SNI 复合模式（REALITY + CDN）",
       "option10": "多节点组合配置",
@@ -247,11 +247,29 @@
     "port": {
       "fixed": "当前模式使用固定入口或多节点端口，不能在此统一修改"
     },
+    "xdns": {
+      "prompt": "mKCP 强制使用 VLESS 加密。启用 XDNS（UDP 53）？[y/N] ",
+      "invalid_choice": "请输入 y 或 n。",
+      "busy": "UDP 53 已被占用或无法绑定。请检查 DNS 服务及其他节点，脚本不会自动停用服务。",
+      "domain": "请输入已完成 NS 委派的 XDNS 子域名（如 t.example.com）",
+      "bad_domain": "子域名无效或过长，请使用有效的 ASCII 域名或 Punycode。",
+      "checking": "正在核对上级域的 NS 委派和本机公网地址…",
+      "no_delegation": "无法确认 DNS 委派。请将子域 NS 指向该子域以外的主机，并将该主机的 A 或 AAAA 记录直连本机公网 IP。检查公网地址探测和出站 DNS 后重试。",
+      "resolvers": "请输入客户端 DNS 解析器（如 1.1.1.1，多个用英文逗号分隔）",
+      "bad_resolver": "解析器无效。请输入 1 至 8 个不重复的 IP、主机名、udp://、tcp:// 或 https:// 地址。",
+      "tcp_warning": "TCP 解析器要求客户端内核包含 XTLS/Xray-core#7354 修复。旧版客户端请使用 UDP 或 DoH。",
+      "unsupported": "无法确认内核支持新版 XDNS 域名和解析器配置。请安装支持该格式的 Xray（v26.10.21 起）。",
+      "risk": "可能缺少 XDNS 服务端崩溃修复（XTLS/Xray-core#7507）。公开 UDP 53 可能导致整个 Xray 服务中断。默认取消。",
+      "accept": "接受此版本的风险并继续，请输入大写 YES，其他输入将取消。",
+      "keys_required": "mKCP 必须使用完整的 VLESS 加密密钥对。已停止支持明文节点，请重新创建节点。",
+      "fixed": "XDNS 监听端口固定为 UDP 53。",
+      "invalid_state": "未找到有效的 XDNS 节点或脚本状态与运行配置不一致。"
+    },
     "vless_enc": {
       "prompt": "是否启用 VLESS enc (ML-KEM-768 后量子) [y/N]: ",
       "running": "正在运行 xray vlessenc 生成配置...",
-      "fail": "xray vlessenc 执行失败或未安装 xray，已跳过 VLESS enc",
-      "parse_fail": "解析 vlessenc 输出失败，已跳过 VLESS enc"
+      "fail": "运行 xray vlessenc 失败，已中止生成。",
+      "parse_fail": "无法从 xray vlessenc 获得完整密钥对，已中止生成。"
     },
     "warp": {
       "status": "WARP PROXY 没有开启，无法添加 WARP 分流",
@@ -542,6 +560,8 @@
     }
   },
   "share": {
+    "xdns_json": "XDNS 客户端 JSON（含凭据，请妥善保管）",
+    "qr_failed": "二维码生成失败，请直接复制分享链接。",
     "client": "客户端配置",
     "extra": "XHTTP 扩展配置(extra)",
     "link": "分享链接",

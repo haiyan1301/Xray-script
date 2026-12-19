@@ -639,6 +639,7 @@ function install_protocol() (
     local nginx_artifact_journal=''
     local install_lock_fd=''
     local rollback_transition='' previous_stack='' old_tag old_backend
+    local collecting_config=0
 
     function rollback_current_protocol_install() {
         txn_begin_rollback || return 0
@@ -653,7 +654,10 @@ function install_protocol() (
 
         txn_finish_enter
         if ! txn_is_committed; then
-            if txn_is_mutation_started; then
+            # Input validation and risk refusal can fail before the first
+            # write. Do not stop/restart an untouched live service in that case.
+            if txn_is_mutation_started && { [[ "${collecting_config}" == 0 ]] ||
+                ! cmp -s -- "${script_snapshot}" "${SCRIPT_CONFIG_PATH}"; }; then
                 rollback_current_protocol_install || status=1
             else
                 rm -f -- \
@@ -739,10 +743,12 @@ function install_protocol() (
     old_tag="$(jq -r '.xray.tag // ""' "${script_snapshot}")" || return 1
     old_backend="$(jq -r '.xray.cdnBackend // ""' "${script_snapshot}")" || return 1
     protocol_uses_nginx "${old_tag}" "${old_backend}" && previous_stack=from-nginx
+    collecting_config=1
     txn_mark_mutation
     if ! exec_handler '--script-config' "${config_tag}"; then
         return 1
     fi
+    collecting_config=0
 
     local cdn_backend=''
     if [[ "${config_tag,,}" == 'cdn' ]]; then

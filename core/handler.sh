@@ -36,6 +36,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 # 引入公共库
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
+source "${PROJECT_ROOT}/lib/mkcp.sh"
 source "${PROJECT_ROOT}/lib/nginx.sh"
 source "${PROJECT_ROOT}/lib/relay.sh"
 source "${PROJECT_ROOT}/lib/relay-menu.sh"
@@ -542,6 +543,13 @@ function normalize_and_validate_xray_state() {
         (($x.privateKey // "") | type) == "string" and
         (($x.target // "") | type) == "string" and
         ($x.nodes | type) == "array" and
+        (if ($x.tag | ascii_downcase) == "multi" then
+            $x.xdns == null and
+            (if any($x.nodes[]; .xdns != null) then
+                ([$x.nodes[] | select(.port == 53)] | length) == 1 and
+                all($x.nodes[]; .xdns == null or ((.tag | ascii_downcase) == "mkcp" and .port == 53))
+            else true end)
+        else $x.xdns == null or (($x.tag | ascii_downcase) == "mkcp" and $x.port == 53) end) and
         ($x.firewallRules | type) == "array" and
         all($x.firewallRules[];
             type == "object" and (.feature | type) == "string" and (.feature | length) > 0 and
@@ -1307,9 +1315,14 @@ function build_multi_node_json() {
         node="$(echo "${node}" | jq --arg uuid "${fallback_uuid}" '.fallback = $uuid')"
         ;;
     mkcp)
-        local kcp_seed
-        kcp_seed="${CONFIG_DATA['seed']:-$(exec_generate '--password')}" || return 1
-        node="$(echo "${node}" | jq --arg seed "${kcp_seed}" '.kcp = $seed')"
+        if [[ -n "${CONFIG_DATA[xdns]:-}" ]]; then
+            [[ "${xray_port}" == 53 ]] || return 1
+            node="$(jq --argjson xdns "${CONFIG_DATA[xdns]}" '.xdns = $xdns' <<<"${node}")" || return 1
+        else
+            local kcp_seed
+            kcp_seed="${CONFIG_DATA['seed']:-$(exec_generate '--password')}" || return 1
+            node="$(echo "${node}" | jq --arg seed "${kcp_seed}" '.kcp = $seed')" || return 1
+        fi
         ;;
     esac
 
@@ -1596,17 +1609,23 @@ function handler_read_multi_xray_config() {
         reset_config_data
         CONFIG_DATA['tag']="${config_tag}"
 
-        echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.port_prompt")" >&2
-        exec_read 'port' || return 1
         local xray_port
-        xray_port="$(generate_unique_multi_port "${CONFIG_DATA['port']}" "${config_tag}" "${used_ports[@]}")" || return 1
+        if [[ "${config_tag,,}" == mkcp ]]; then
+            read_mkcp_transport "${used_ports[@]}" || return 1
+        fi
+        if [[ -n "${CONFIG_DATA[xdns]:-}" ]]; then
+            xray_port=53
+        else
+            echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.port_prompt")" >&2
+            exec_read 'port' || return 1
+            xray_port="$(generate_unique_multi_port "${CONFIG_DATA['port']}" "${config_tag}" "${used_ports[@]}")" || return 1
+            read_multi_node_protocol_fields "${config_tag}" || return 1
+        fi
         used_ports+=("${xray_port}")
         echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.port_assigned" | sed "s/{port}/${xray_port}/g")" >&2
 
-        read_multi_node_protocol_fields "${config_tag}" || return 1
-
         protocol_uses_hy2_certificate "${config_tag}" && has_hy2='y'
-        if [[ "${vless_enc_prompted}" == 'n' ]] && protocol_uses_vless_enc "${config_tag}"; then
+        if [[ "${config_tag,,}" != 'mkcp' && "${vless_enc_prompted}" == 'n' ]] && protocol_uses_vless_enc "${config_tag}"; then
             # VLESS enc is a shared setting for VLESS nodes. Ask while an
             # applicable node is being configured so a trailing HY2 node does
             # not appear to own this option.
@@ -1845,10 +1864,10 @@ function handler_routing() {
 # 功能描述: 重置脚本配置文件 (config.json) 中指定部分的字段。
 #           1. 根据目标配置部分 (xray/nginx) 调用 reset_json_fields。
 #           2. 保留特定字段不变，其他字段清空。
-#           3. 将重置后的配置写回 SCRIPT_CONFIG_PATH 文件。
+#           3. 仅在内存中重置，整份配置通过校验后再统一写入。
 # 参数:
 #   $1: TARGET_CONFIG - 目标配置部分 ("xray" 或 "nginx")，默认为 "xray"
-# 返回值: 无 (直接修改 SCRIPT_CONFIG 全局变量和 SCRIPT_CONFIG_PATH 文件)
+# 返回值: 0-成功 1-失败，仅更新内存中的 SCRIPT_CONFIG
 # =============================================================================
 function handler_reset_script_config() {
     runtime_guard_preflight || return 1
@@ -1865,14 +1884,23 @@ function handler_reset_script_config() {
             'cdnCertFullchain' 'cdnCertPrivkey' \
             'cdnDownCertHostname' 'cdnDownCertSource' \
             'cdnDownCertFullchain' 'cdnDownCertPrivkey' \
-            'hy2CertAcmeDomain')
+            'hy2CertAcmeDomain') || return 1
+        SCRIPT_CONFIG="$(jq 'del(.xray.xdns, .xray.xdnsRiskAcceptedVersion) | .xray.nodes = []' <<<"${SCRIPT_CONFIG}")" || return 1
         ;;
     nginx)
         # 重置 nginx 部分，保留 version, ca 字段
         SCRIPT_CONFIG=$(reset_json_fields "${SCRIPT_CONFIG}" 'nginx' 'version' 'ca')
         ;;
     esac
-    # 将重置后的脚本配置写入文件
+}
+
+# Check a currently installed core before replacing any settings. On the first
+# installation handler_install gates the release before invoking the installer.
+function save_protocol_settings() {
+    if [[ -x "${XRAY_BIN_PATH}" ]]; then
+        prepare_xdns_runtime y || return 1
+    fi
+    runtime_guard_assert_current || return 1
     write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"
 }
 
@@ -1971,8 +1999,8 @@ function handler_script_config() {
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cf "${CONFIG_DATA['hy2_cert_fullchain']}" '.xray.hy2CertFullchain = $cf')"
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ck "${CONFIG_DATA['hy2_cert_privkey']}" '.xray.hy2CertPrivkey = $ck')"
         fi
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
-        return 0
+        save_protocol_settings
+        return $?
     fi
     # 获取端口，默认 443
     local XRAY_PORT="${CONFIG_DATA['port']:-443}"
@@ -1993,7 +2021,10 @@ function handler_script_config() {
         TROJAN_PASSWORD="${CONFIG_DATA['password']:-$(exec_generate '--password')}" || return 1
     fi
     if [[ "${CONFIG_TAG,,}" == 'mkcp' ]]; then
-        KCP_SEED="${CONFIG_DATA['seed']:-$(exec_generate '--password')}" || return 1
+        CONFIG_DATA['vless_enc_enable']='y'
+        if [[ -z "${CONFIG_DATA[xdns]:-}" ]]; then
+            KCP_SEED="${CONFIG_DATA['seed']:-$(exec_generate '--password')}" || return 1
+        fi
     fi
     if protocol_uses_xhttp "${CONFIG_TAG}"; then
         XHTTP_PATH="${CONFIG_DATA['path']:-$(exec_generate '--path')}" || return 1
@@ -2053,8 +2084,10 @@ function handler_script_config() {
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg uuid "${FALLBACK_UUID}" '.xray.fallback = $uuid')"
         ;;
     mkcp)
-        # 为 mKCP 生成随机端口并更新 Seed，若用户指定了端口则使用指定的
-        if [[ -z "${CONFIG_DATA['port']}" ]]; then
+        if [[ -n "${CONFIG_DATA[xdns]:-}" ]]; then
+            XRAY_PORT=53
+            SCRIPT_CONFIG="$(jq --argjson xdns "${CONFIG_DATA[xdns]}" '.xray.xdns = $xdns' <<<"${SCRIPT_CONFIG}")" || return 1
+        elif [[ -z "${CONFIG_DATA['port']}" ]]; then
             XRAY_PORT="$(generate_unique_multi_port '' 'mKCP')" || return 1
         else
             XRAY_PORT="${CONFIG_DATA['port']}"
@@ -2152,8 +2185,7 @@ function handler_script_config() {
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg dec "${CONFIG_DATA['vless_enc_decryption']}" '.xray.vlessEncDecryption = $dec')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg enc "${CONFIG_DATA['vless_enc_encryption']}" '.xray.vlessEncEncryption = $enc')"
     fi
-    # 将更新后的脚本配置写入文件
-    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+    save_protocol_settings
 }
 
 # =============================================================================
@@ -2335,8 +2367,55 @@ function handler_multi_firewall_ports() {
     done
 }
 
+# mKCP always needs VLESS encryption. In multi mode vlessEncEnable controls
+# only the other VLESS nodes. Never rotate keys during a routing/WARP rebuild.
+function prepare_vless_keys() {
+    local skip="$1" tag="$2" mandatory=n enabled dec enc
+    if [[ "${tag,,}" == mkcp ]] || { [[ "${tag,,}" == multi ]] &&
+        jq -e 'any(.xray.nodes[]; (.tag | ascii_downcase) == "mkcp")' <<<"${SCRIPT_CONFIG}" >/dev/null; }; then
+        mandatory=y
+    fi
+    enabled="$(jq -r '.xray.vlessEncEnable // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    if [[ "${mandatory}" != y && "${enabled}" != y ]]; then
+        if [[ "${enabled}" == n && "${skip}" != 1 ]]; then
+            SCRIPT_CONFIG="$(jq '.xray.vlessEncDecryption = "" | .xray.vlessEncEncryption = ""' <<<"${SCRIPT_CONFIG}")" || return 1
+        fi
+        return 0
+    fi
+
+    dec="$(jq -r '.xray.vlessEncDecryption // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    enc="$(jq -r '.xray.vlessEncEncryption // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    if [[ "${skip}" != 1 && -z "${dec}" && -z "${enc}" ]]; then
+        generate_vless_key_pair || return 1
+        dec="${CONFIG_DATA[vless_enc_decryption]:-}"
+        enc="${CONFIG_DATA[vless_enc_encryption]:-}"
+        SCRIPT_CONFIG="$(jq --arg dec "${dec}" --arg enc "${enc}" \
+            '.xray.vlessEncDecryption = $dec | .xray.vlessEncEncryption = $enc' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
+    if [[ "${mandatory}" == y && ! ( "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" == 1 && "${_XRAY_GENERATE_ONLY:-0}" == 1 ) ]] &&
+        ! valid_vless_key_pair "${dec}" "${enc}"; then
+        log_error "$(t ".handler.xdns.keys_required")" >&2
+        return 1
+    fi
+    if [[ "${tag,,}" == mkcp ]]; then
+        SCRIPT_CONFIG="$(jq '.xray.vlessEncEnable = "y"' <<<"${SCRIPT_CONFIG}")" || return 1
+    fi
+}
+
+function append_warp_outbound() {
+    local warp_host outbound
+    if ! warp_host="$(obtain_warp_endpoint)" || [[ -z "${warp_host}" ]]; then
+        log_error "$(t ".${CUR_FILE}.warp.unavailable")" >&2
+        log_tip "$(t ".${CUR_FILE}.warp.repair_hint")" >&2
+        return 1
+    fi
+    outbound="$(jq -cn --arg address "${warp_host}" \
+        '{tag:"warp",protocol:"socks",settings:{servers:[{address:$address,port:40001}]}}')" || return 1
+    outbound="$(render_managed_outbound "${outbound}")" || return 1
+    XRAY_CONFIG="$(jq --argjson outbound "${outbound}" '.outbounds += [$outbound]' <<<"${XRAY_CONFIG}")" || return 1
+}
+
 function handler_multi_xray_config() {
-    local skip_vlessenc="${1:-0}"
     local nodes="$(echo "${SCRIPT_CONFIG}" | jq -c '.xray.nodes // []')"
     local node_count="$(echo "${nodes}" | jq 'length')"
     local PRIVATE_KEY="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.privateKey // ""')"
@@ -2362,35 +2441,11 @@ function handler_multi_xray_config() {
         XRAY_RUNTIME_RULES="$(printf '%s\n' "${XRAY_RULES}" | jq -c '[.[] | select((.outboundTag // "") != "warp")]')" || return 1
     fi
     local VLESS_ENC_DECRYPTION="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncDecryption // ""')"
-    local VLESS_ENC_ENCRYPTION="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEncryption // ""')"
     local VLESS_ENC_ENABLE="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEnable // ""')"
 
     if [[ "${node_count}" -eq 0 ]]; then
         log_error "$(t ".${CUR_FILE}.multi.no_nodes")" >&2
         return 1
-    fi
-
-    if [[ "${skip_vlessenc}" != "1" ]]; then
-        if [[ "${VLESS_ENC_ENABLE}" == "y" ]]; then
-            if [[ -z "${VLESS_ENC_DECRYPTION}" || -z "${VLESS_ENC_ENCRYPTION}" ]]; then
-                run_vlessenc_prompt 1
-                if [[ -n "${CONFIG_DATA['vless_enc_decryption']:-}" && -n "${CONFIG_DATA['vless_enc_encryption']:-}" ]]; then
-                    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
-                        --arg dec "${CONFIG_DATA['vless_enc_decryption']}" \
-                        --arg enc "${CONFIG_DATA['vless_enc_encryption']}" '
-                        .xray.vlessEncDecryption = $dec |
-                        .xray.vlessEncEncryption = $enc
-                    ')"
-                    VLESS_ENC_DECRYPTION="${CONFIG_DATA['vless_enc_decryption']}"
-                else
-                    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.vlessEncDecryption = "" | .xray.vlessEncEncryption = ""')"
-                    VLESS_ENC_DECRYPTION=""
-                fi
-            fi
-        elif [[ "${VLESS_ENC_ENABLE}" == "n" ]]; then
-            SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.vlessEncDecryption = "" | .xray.vlessEncEncryption = ""')"
-            VLESS_ENC_DECRYPTION=""
-        fi
     fi
 
     XRAY_CONFIG="$(jq '.inbounds = [.inbounds[0]]' "${SCRIPT_XRAY_DIR}/XHTTP.json")" || return 1
@@ -2419,7 +2474,7 @@ function handler_multi_xray_config() {
             map(.tag = (.tag + "-" + $suffix)) | .[0].port = $port
         ')"
 
-        if [[ -n "${VLESS_ENC_DECRYPTION}" ]]; then
+        if [[ "${node_tag_lower}" != mkcp && -n "${VLESS_ENC_DECRYPTION}" && "${VLESS_ENC_ENABLE}" != n ]]; then
             node_inbounds="$(echo "${node_inbounds}" | jq --arg dec "${VLESS_ENC_DECRYPTION}" '
                 map(
                     if .protocol? == "vless" and
@@ -2435,11 +2490,11 @@ function handler_multi_xray_config() {
         case "${node_tag_lower}" in
         mkcp)
             local node_uuid="$(echo "${node}" | jq -r '.uuid')"
-            local kcp_seed="$(echo "${node}" | jq -r '.kcp')"
-            node_inbounds="$(echo "${node_inbounds}" | jq --arg uuid "${node_uuid}" --arg seed "${kcp_seed}" '
-                .[0].settings.clients[0].id = $uuid |
-                .[0].streamSettings.finalmask.udp[0].settings.value = $seed
-            ')"
+            local stream
+            stream="$(mkcp_stream "${node}")" || return 1
+            node_inbounds="$(jq --arg uuid "${node_uuid}" --argjson stream "${stream}" --arg dec "${VLESS_ENC_DECRYPTION}" '
+                .[0].settings.clients[0].id = $uuid | .[0].settings.decryption = $dec | .[0].streamSettings = $stream
+            ' <<<"${node_inbounds}")" || return 1
             ;;
         vision)
             local node_uuid="$(echo "${node}" | jq -r '.uuid')"
@@ -2608,18 +2663,7 @@ function handler_multi_xray_config() {
     multi_add_optional_block_rules "${XRAY_RULES_BT}" "${XRAY_RULES_CN}" "${XRAY_RULES_AD}" || return 1
 
     if [[ "${WARP_STATUS:-0}" -eq 1 ]]; then
-        local warp_host=''
-        # 升级后旧容器没有 127.0.0.1:40001 回环端点，--obtain-container-ip 会拒绝；
-        # 先健康检查并尽力 --repair-warp 完成容器迁移，再取端点（否则所有配置重建
-        # 都会被旧容器卡死）。
-        if ! warp_host="$(obtain_warp_endpoint)" || [[ -z "${warp_host}" ]]; then
-            log_error "$(t ".${CUR_FILE}.warp.unavailable")" >&2
-            log_tip "$(t ".${CUR_FILE}.warp.repair_hint")" >&2
-            return 1
-        fi
-        local socks_config
-        socks_config="$(jq -n --arg address "${warp_host}" '[{tag:"warp",protocol:"socks",settings:{servers:[{address:$address,port:40001}]}}]')" || return 1
-        XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson socks_config "${socks_config}" '.outbounds += $socks_config')"
+        append_warp_outbound || return 1
     fi
 
     local reverse_status=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.reverse // 0')
@@ -2680,7 +2724,6 @@ function handler_xray_config() {
     local HY2_AUTH="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.hy2auth // ""')"        # 获取 HY2 auth
     local FALLBACK_UUID="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.fallback // ""')"  # 获取 Fallback UUID
     local TROJAN_PASSWORD="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.trojan // ""')" # 获取 Trojan 密码
-    local KCP_SEED="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.kcp // ""')"            # 获取 mKCP Seed
     local TARGET_DOMAIN="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.target // ""')"    # 获取目标域名
     local SERVER_NAMES="$(echo "${SCRIPT_CONFIG}" | jq -c '.xray.serverNames // []')" # 获取服务器名称
     local PRIVATE_KEY="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.privateKey // ""')"  # 获取私钥
@@ -2706,15 +2749,21 @@ function handler_xray_config() {
     if [[ "${WARP_STATUS:-0}" -ne 1 ]]; then
         XRAY_RUNTIME_RULES="$(printf '%s\n' "${XRAY_RULES}" | jq -c '[.[] | select((.outboundTag // "") != "warp")]')" || return 1
     fi
+    if [[ "${CONFIG_TAG,,}" == mkcp || "${CONFIG_TAG,,}" == multi ]]; then
+        local interactive=n
+        [[ "${skip_vlessenc}" == 1 ]] || interactive=y
+        prepare_xdns_runtime "${interactive}" || return 1
+    fi
+    if protocol_uses_vless_enc "${CONFIG_TAG}" || protocol_is_multi_config "${CONFIG_TAG}"; then
+        prepare_vless_keys "${skip_vlessenc}" "${CONFIG_TAG}" || return 1
+    fi
     local VLESS_ENC_DECRYPTION="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncDecryption // ""')"
-    local VLESS_ENC_ENCRYPTION="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEncryption // ""')"
-    local VLESS_ENC_ENABLE="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEnable // ""')"
     local CDN_BACKEND="$(get_cdn_backend)"
     if [[ "${CONFIG_TAG,,}" == 'cdn' ]]; then
         validate_cdn_split_domains || return 1
     fi
     if protocol_is_multi_config "${CONFIG_TAG}"; then
-        handler_multi_xray_config "${skip_vlessenc}"
+        handler_multi_xray_config
         return $?
     fi
     if protocol_uses_xhttp "${CONFIG_TAG}"; then
@@ -2725,28 +2774,6 @@ function handler_xray_config() {
             return 1
         fi
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg path "${XHTTP_PATH}" '.xray.path = $path')"
-    fi
-    if protocol_uses_vless_enc "${CONFIG_TAG}" && [[ "${skip_vlessenc}" != "1" ]]; then
-        if [[ "${VLESS_ENC_ENABLE}" == "y" ]]; then
-            if [[ -z "${VLESS_ENC_DECRYPTION}" || -z "${VLESS_ENC_ENCRYPTION}" ]]; then
-                run_vlessenc_prompt 1
-                if [[ -n "${CONFIG_DATA['vless_enc_decryption']:-}" && -n "${CONFIG_DATA['vless_enc_encryption']:-}" ]]; then
-                    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq \
-                        --arg dec "${CONFIG_DATA['vless_enc_decryption']}" \
-                        --arg enc "${CONFIG_DATA['vless_enc_encryption']}" '
-                        .xray.vlessEncDecryption = $dec |
-                        .xray.vlessEncEncryption = $enc
-                    ')"
-                    VLESS_ENC_DECRYPTION="${CONFIG_DATA['vless_enc_decryption']}"
-                else
-                    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.vlessEncDecryption = "" | .xray.vlessEncEncryption = ""')"
-                    VLESS_ENC_DECRYPTION=""
-                fi
-            fi
-        elif [[ "${VLESS_ENC_ENABLE}" == "n" ]]; then
-            SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.vlessEncDecryption = "" | .xray.vlessEncEncryption = ""')"
-            VLESS_ENC_DECRYPTION=""
-        fi
     fi
     # 加载对应配置标签的 Xray 配置模板
     XRAY_CONFIG="$(jq '.' "${SCRIPT_XRAY_DIR}/${CONFIG_TAG}.json")" || return 1
@@ -2807,7 +2834,7 @@ function handler_xray_config() {
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson port "${XRAY_PORT}" '.inbounds[1].port = $port')"
     fi
     # 若启用了 VLESS enc，将 decryption 写入 VLESS inbounds
-    if [[ -n "${VLESS_ENC_DECRYPTION}" ]]; then
+    if [[ "${CONFIG_TAG,,}" != mkcp && -n "${VLESS_ENC_DECRYPTION}" ]]; then
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg dec "${VLESS_ENC_DECRYPTION}" '
             .inbounds |= map(
                 if .protocol? == "vless" and
@@ -2864,8 +2891,11 @@ function handler_xray_config() {
     # 根据配置标签更新特定字段 (第二部分)
     case "${CONFIG_TAG,,}" in
     mkcp)
-        # 更新 mKCP Seed
-        XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg seed "${KCP_SEED}" '.inbounds[1].streamSettings.finalmask.udp[0].settings.value = $seed')"
+        local stream
+        stream="$(mkcp_stream "$(jq -c '.xray' <<<"${SCRIPT_CONFIG}")")" || return 1
+        XRAY_CONFIG="$(jq --argjson stream "${stream}" --arg dec "${VLESS_ENC_DECRYPTION}" '
+            .inbounds[1].settings.decryption = $dec | .inbounds[1].streamSettings = $stream
+        ' <<<"${XRAY_CONFIG}")" || return 1
         ;;
     vision)
         # 更新 Reality 服务器名称、私钥和 Short IDs
@@ -2931,20 +2961,7 @@ function handler_xray_config() {
     fi
     # 处理 WARP 状态
     if [[ "${WARP_STATUS:-0}" -eq 1 ]]; then
-        # 升级后旧容器没有 127.0.0.1:40001 回环端点，--obtain-container-ip 会拒绝；
-        # 先健康检查并尽力 --repair-warp 完成容器迁移，再取端点（否则所有配置重建
-        # 都会被旧容器卡死）。
-        local warp_host=''
-        if ! warp_host="$(obtain_warp_endpoint)" || [[ -z "${warp_host}" ]]; then
-            log_error "$(t ".${CUR_FILE}.warp.unavailable")" >&2
-            log_tip "$(t ".${CUR_FILE}.warp.repair_hint")" >&2
-            return 1
-        fi
-        # 构造 WARP Socks 出站配置 JSON
-        local socks_config
-        socks_config="$(jq -n --arg address "${warp_host}" '[{tag:"warp",protocol:"socks",settings:{servers:[{address:$address,port:40001}]}}]')" || return 1
-        # 将 WARP 出站配置添加到 Xray 配置中
-        XRAY_CONFIG=$(echo "${XRAY_CONFIG}" | jq --argjson socks_config "${socks_config}" '.outbounds += $socks_config')
+        append_warp_outbound || return 1
     fi
     # 应用反向代理配置
     local reverse_status=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.reverse // 0')
@@ -2990,11 +3007,7 @@ function handler_xray_config() {
 }
 
 # =============================================================================
-# 函数名称: run_vlessenc_prompt
-# 功能描述: 询问是否启用 VLESS enc，若选是则执行 xray vlessenc（选择 ML-KEM-768），
-#           解析 decryption/encryption 并写入 CONFIG_DATA。
-# 参数: 无
-# 返回值: 无 (直接修改 CONFIG_DATA 全局关联数组)
+# 为支持可选加密的协议记录选择。mKCP 单独强制生成密钥。
 # =============================================================================
 function run_vlessenc_choice() {
     local eof_default="${1:-}"
@@ -3044,31 +3057,31 @@ function run_github_proxy_choice() {
     fi
 }
 
-function run_vlessenc_prompt() {
-    local auto="${1:-0}"
-    local vless_enc_reply
-    if [[ "${auto}" != "1" ]]; then
-        log_config "$(t ".${CUR_FILE}.vless_enc.prompt")" >&2
-        read -r vless_enc_reply
-    else
-        vless_enc_reply="y"
-    fi
-    if [[ "${vless_enc_reply,,}" != "y" ]]; then
-        return 0
-    fi
-    if ! cmd_exists 'xray'; then
-        log_warn "$(t ".${CUR_FILE}.vless_enc.fail")" >&2
-        return 0
+function generate_vless_key_pair() {
+    local binary="${XRAY_BIN_PATH}" vlessenc_output decryption encryption
+    if [[ ! -x "${binary}" && -z "${XRAY_BIN_PATH_OVERRIDE:-}" ]]; then
+        binary=xray
     fi
     log_config "$(t ".${CUR_FILE}.vless_enc.running")" >&2
-    local vlessenc_output
-    vlessenc_output="$(printf '2\n' | xray vlessenc 2>&1)" || true
-    local decryption encryption
-    decryption="$(echo "${vlessenc_output}" | grep '"decryption"' | tail -1 | sed 's/.*"decryption": *"\([^"]*\)".*/\1/')"
-    encryption="$(echo "${vlessenc_output}" | grep '"encryption"' | tail -1 | sed 's/.*"encryption": *"\([^"]*\)".*/\1/')"
-    if [[ -z "${decryption}" || -z "${encryption}" ]]; then
-        log_warn "$(t ".${CUR_FILE}.vless_enc.parse_fail")" >&2
-        return 0
+    if ! vlessenc_output="$("${binary}" vlessenc <<<2 2>/dev/null)"; then
+        log_error "$(t ".${CUR_FILE}.vless_enc.fail")" >&2
+        return 1
+    fi
+    # The CLI prints *two* pairs. Read the final adjacent pair, never mix a
+    # truncated ML-KEM result with the earlier X25519 key.
+    local -a fields=()
+    mapfile -t fields < <(sed -nE 's/^[[:space:]]*"(decryption|encryption)"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1=\2/p' <<<"${vlessenc_output}" | tail -2)
+    [[ "${#fields[@]}" == 2 ]] || {
+        log_error "$(t ".${CUR_FILE}.vless_enc.parse_fail")" >&2
+        return 1
+    }
+    decryption="${fields[0]#decryption=}"
+    encryption="${fields[1]#encryption=}"
+    # Newly generated pairs must use the ML-KEM-768 authentication choice.
+    local secret="${decryption##*.}"
+    if [[ "${#secret}" != 86 ]] || ! valid_vless_key_pair "${decryption}" "${encryption}"; then
+        log_error "$(t ".${CUR_FILE}.vless_enc.parse_fail")" >&2
+        return 1
     fi
     CONFIG_DATA['vless_enc_decryption']="${decryption}"
     CONFIG_DATA['vless_enc_encryption']="${encryption}"
@@ -3101,8 +3114,11 @@ function handler_read_xray_config() {
         exec_read 'block-cn' || return 1
         exec_read 'block-ad' || return 1
     fi
+    if [[ "${CONFIG_TAG,,}" == mkcp ]]; then
+        read_mkcp_transport || return 1
+    fi
     # SNI/CDN 对外固定由 Nginx 监听 443，询问端口只会产生一个不会生效的值。
-    if protocol_reads_public_port "${CONFIG_TAG}"; then
+    if protocol_reads_public_port "${CONFIG_TAG}" && [[ -z "${CONFIG_DATA[xdns]:-}" ]]; then
         exec_read 'port' || return 1
     fi
     # 协议专属字段：清单与顺序来自 lib/protocols.sh 的 PROTOCOL_FIELDS，
@@ -3110,6 +3126,7 @@ function handler_read_xray_config() {
     local config_fields field
     local -a field_list=()
     config_fields="$(protocol_fields "${CONFIG_TAG}")" || config_fields=''
+    [[ -z "${CONFIG_DATA[xdns]:-}" ]] || config_fields=''
     # Keep stdin available for each nested prompt; see the corresponding
     # multi-node reader above for why this is an array loop rather than a
     # here-string-fed while loop.
@@ -3118,7 +3135,9 @@ function handler_read_xray_config() {
         [[ -n "${field}" ]] || continue
         exec_read "${field}" || return 1
     done
-    if protocol_uses_vless_enc "${CONFIG_TAG}"; then
+    if [[ "${CONFIG_TAG,,}" == mkcp ]]; then
+        CONFIG_DATA['vless_enc_enable']='y'
+    elif protocol_uses_vless_enc "${CONFIG_TAG}"; then
         run_vlessenc_choice || return 1
     fi
     if protocol_uses_reality "${CONFIG_TAG}"; then
@@ -4804,6 +4823,10 @@ function handler_change_xray_port() {
     local CONFIG_TAG="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag')"
     local previous_script_config="${SCRIPT_CONFIG}" previous_xray_config
 
+    if [[ "${CONFIG_TAG,,}" == mkcp ]] && script_uses_xdns; then
+        log_tip "$(t '.handler.xdns.fixed')" >&2
+        return 1
+    fi
     if ! protocol_reads_public_port "${CONFIG_TAG}"; then
         log_tip "$(t ".${CUR_FILE}.port.fixed")" >&2
         return 1
@@ -4999,6 +5022,9 @@ function handler_install() {
     fi
     # 检查 Xray 命令是否存在，或是否强制安装
     if [[ ! -x "${XRAY_BIN_PATH}" || "${force_install}" != n ]]; then
+        if script_uses_xdns; then
+            xdns_authorize_version "${CONFIG_DATA['version']}" y || return 1
+        fi
         # The pinned upstream installer already runs its units as User=xray.
         ensure_service_users || return 1
         local use_gh_proxy_reply
@@ -8019,7 +8045,9 @@ function handler_quick_install() {
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
     # Legacy quick installs still collect both post-quantum choices together,
     # before any package installation output begins.
-    if protocol_uses_vless_enc "${quick_install_type}"; then
+    if [[ "${quick_install_type,,}" == mkcp ]]; then
+        CONFIG_DATA['vless_enc_enable']='y'
+    elif protocol_uses_vless_enc "${quick_install_type}"; then
         # Preserve the legacy non-interactive quick-install default on EOF.
         run_vlessenc_choice 'y' || return 1
     fi

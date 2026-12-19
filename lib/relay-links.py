@@ -192,6 +192,7 @@ def parse_link(link):
         security = params.get("security", "none")
         if transport == "kcp":
             require(scheme == "vless" and security == "none")
+            require(params.get("encryption", "none") != "none")
             require(set(params) <= {"type", "security", "seed", "headerType", "encryption"})
             require(params.get("headerType", "none") == "none")
             seed = clean_string(params.get("seed", ""), 1, 4096)
@@ -309,6 +310,8 @@ def validate_node(node):
         keys(stream, {"network", "security", "kcpSettings", "finalmask"},
              {"network", "security", "kcpSettings", "finalmask"})
         require(protocol == "vless" and security == "none" and not user.get("flow"))
+        # Old entries must remain removable in the relay menu. parse_link and
+        # relay_saved_outbound reject plaintext before import and use.
         require(stream["kcpSettings"] == {"uplinkCapacity": 100, "downlinkCapacity": 100,
                 "congestion": True, "readBufferSize": 5, "writeBufferSize": 5})
         mask = stream["finalmask"]

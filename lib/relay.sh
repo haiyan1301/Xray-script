@@ -242,17 +242,48 @@ function normalize_and_validate_relay_state() {
     SCRIPT_CONFIG="$(printf '%s\n' "${normalized}" | jq --argjson domains "${domains}" '.xray.relay.domains = $domains')" || return 1
 }
 
+# Newer Xray builds have removed settings.servers and settings.vnext.
+# Keep the saved import format stable. Convert only generated single-server
+# outbounds, never arbitrary runtime JSON or the legacy drift comparison.
+function render_managed_outbound() {
+    local outbound="$1" probe
+    if [[ "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 && -x "${XRAY_BIN_PATH:-}" ]] &&
+        ! probe="$("${XRAY_BIN_PATH}" run -test -format json -config stdin: 2>&1 \
+            <<<'{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":40001}]}}]}')"; then
+        # Only an explicit removal diagnostic warrants changing the schema.
+        # Otherwise let the normal full-config check validate the original.
+        if [[ "${probe}" != *'settings.servers'* ]]; then
+            printf '%s\n' "${outbound}"
+            return
+        fi
+        jq -ce '
+            if .settings.vnext then .settings = .settings.vnext[0]
+            elif .settings.servers then .settings = .settings.servers[0]
+            else . end |
+            if .settings.users then .settings |= (del(.users) + .users[0]) else . end
+        ' <<<"${outbound}"
+        return
+    fi
+    printf '%s\n' "${outbound}"
+}
+
 function relay_build_outbound() {
+    local outbound
+    outbound="$(relay_saved_outbound "$1")" || return 1
+    render_managed_outbound "${outbound}"
+}
+
+function relay_saved_outbound() {
     local node="$1" canonical
     relay_validate_node "${node}" || return 1
     canonical="$(relay_resolve_endpoint "$(printf '%s\n' "${node}" | jq -r '.address')" "$(printf '%s\n' "${node}" | jq -r '.port')")" || return 1
     if printf '%s\n' "${node}" | jq -e 'has("outbound")' >/dev/null; then
-        if printf '%s\n' "${node}" | jq -e '
+        if [[ "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]] && printf '%s\n' "${node}" | jq -e '
             .outbound.protocol == "vless" and .outbound.streamSettings.network == "kcp" and
             .outbound.streamSettings.security == "none" and
             .outbound.settings.vnext[0].users[0].encryption == "none"
-        ' >/dev/null && python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).is_global else 1)' "${canonical}"; then
-            relay_error 'Public mKCP relays require VLESS encryption in current Xray. Enable encryption on server B and import its new link, or use a private relay IP.'
+        ' >/dev/null; then
+            relay_error 'mKCP relays require VLESS Encryption. Recreate the server node and import its new link.'
             return 1
         fi
         printf '%s\n' "${node}" | jq --arg address "${canonical}" '
@@ -263,8 +294,6 @@ function relay_build_outbound() {
         '
         return
     fi
-    # Modern Xray accepts the long-standing vnext form as well as flat VLESS
-    # settings; use the former for compatibility with existing installations.
     printf '%s\n' "${node}" | jq --arg address "${canonical}" '
         . as $n |
         {tag:("xray-script-relay-" + .id),protocol:.protocol} +

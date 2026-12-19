@@ -13,14 +13,14 @@
 | Vision | VLESS + raw/TCP + REALITY |
 | XHTTP | VLESS + XHTTP + REALITY，保留 path、mode、SNI、加密等参数 |
 | Trojan | Trojan + XHTTP + REALITY |
-| mKCP | VLESS + mKCP + `security=none` |
+| 普通 mKCP | VLESS + mKCP，必须包含 seed 和 VLESS 加密参数 |
 | HY2 | Hysteria2 + TLS |
 | SS2022 | Shadowsocks 2022 密码套件 |
 | 手动填写 | SOCKS5，或 VLESS + REALITY TCP |
 
 CDN 和 Fallback 不是本次承诺的导入场景。独立分享链接只描述连接参数，无法可靠推断它来自独立 XHTTP 还是某个 Fallback/CDN 部署，解析器按实际协议组合校验；需要部署身份保证时应由操作者核对来源。未知协议组合、相互冲突或重复参数、格式损坏的凭据会被拒绝，避免丢掉参数后看似成功地导入。
 
-其中 CDN 的 VLESS `security=tls`、WebSocket/gRPC、拆分下载设置和 HY2 跳过证书验证等组合不在导入范围。VLESS mKCP 使用 `security=none` 时还受核心版本安全约束：测试使用的 Xray 26.10.21 拒绝向公网 IP 建立未启用 VLESS 加密的该类出站；B 需启用相应 VLESS 加密，或使用适合该部署的私网地址，不能把链接解析成功当作核心必然接受。
+中转导入不支持 CDN 的 VLESS `security=tls`、WebSocket/gRPC、拆分下载、跳过证书验证的 HY2 和 XDNS 的 `fm`。普通 mKCP 即使使用私网地址，也必须提供 VLESS 加密参数。XDNS 链接请直接导入支持 `fm` 的 v2rayN，或使用脚本导出的客户端 JSON。
 
 导入节点允许 IP 和域名地址。域名在启用/重建时以超时限制解析，检查全部解析地址是否指回本机 Xray 监听端口后，向当前候选配置写入一个实际 IP；原域名及 TLS/REALITY SNI 保存在节点状态中。解析失败会中止此次应用，DNS 地址变更需要重新应用或重建才能生效。未启用的已保存节点不依赖实时 DNS 可用性。手动填写的节点地址使用 IP 字面量。
 
@@ -78,16 +78,6 @@ CDN 和 Fallback 不是本次承诺的导入场景。独立分享链接只描述
 | 手工使用保留标签 | `xray-script-relay-*` 出站与 `xray-script-relay` 路由标签由脚本管理，不应用于手工扩展。 |
 | 已建立连接 | 改策略会重启 Xray，已有连接可能中断。节点测试只能说明测试时刻和测试目标的可达性。 |
 
-## 验证
+## 验证出口
 
-自动回归入口：
-
-```bash
-python3 -m unittest discover -s tests -v
-python3 tests/check_core_configs.py --xray /path/to/xray --smoke
-python3 tests/check_relay_data_plane.py --xray /path/to/xray
-```
-
-新增回归覆盖输入、域名规范化、所有现有协议模板、Fallback 和多节点标签、规则优先级、重复应用、关闭清理、悬空引用/循环、旧配置迁移、手工配置漂移、重启失败回滚、域名解析和并发文件修改。核心矩阵新增 14 个中转场景，合计 45 组配置由官方 Xray 26.10.21 校验并在临时端口启动，包含 WARP、反向代理、LAN、多节点、Fallback 和两种 CDN 后端。该测试不访问远端 B。
-
-核心配置校验和本机测试无法替代 A、B 两台真实服务器的出口验证：应分别验证 TCP、UDP、UDP 443、目标 IP、根域名/子域名/精确域名、屏蔽规则、WARP、B 掉线，以及域名缺失时的策略。
+在客户端分别验证 TCP、UDP、UDP 443 和域名分流，检查命中规则和未命中规则的出口地址。再确认关闭中转后恢复原有 WARP 或直连策略。

@@ -2,9 +2,9 @@
 [中文](/README.md) | English
 # Xray Management Script :sparkles:
 
-* A pure Shell-written Xray management script for Xray
+* An Xray management script using Bash, jq and Python 3
 * Optional configurations:
-  * mKCP (VLESS-mKCP-seed)
+  * [Encrypted mKCP with seed or XDNS](#encrypted-mkcp-and-xdns)
   * Vision (VLESS-Vision-REALITY)
   * XHTTP (VLESS-XHTTP-REALITY)
   * trojan (Trojan-XHTTP-REALITY)
@@ -14,7 +14,7 @@
   * CDN-only mode (VLESS-XHTTP-TLS, without REALITY)
   * SNI (includes Vision_REALITY, XHTTP_REALITY, XHTTP_TLS)
   * Multi-node composite configuration
-* Optional VLESS Encryption (VLESS enc with post-quantum ML-KEM-768 key encapsulation)
+* mKCP requires VLESS Encryption with ML-KEM-768. Other supported modes can opt in.
 * Optional ML-DSA-65 post-quantum signature verification for REALITY
 * CDN and SNI are separate modes: CDN deploys XHTTP over TLS with either an Nginx backend or a low-resource direct Xray TLS backend; SNI enables REALITY and SNI traffic splitting
 * HY2 supports domain, short-lived IP, and custom certificates; custom certificates are checked against their key and SAN/CN
@@ -34,7 +34,7 @@
   * Supports non-overlapping private IPv4 CIDRs and Linux host/gateway modes
   * Generates isolated credentials, restricted routes, and a deployable systemd package for each site
 * Xray ports default/fill:
-  * VLESS-mKCP: Randomly generated
+  * Ordinary mKCP uses a random port by default. XDNS always uses UDP 53.
   * ALL-REALITY: 443
 * UUID default/fill:
   * Randomly generated
@@ -59,7 +59,7 @@
 ## Recent Features and Flow Changes
 
 * Vision collects routing/block choices, port, UUID, target, Short ID, VLESS Encryption, ML-DSA-65, and the first-install GitHub proxy choice before downloading or installing Xray. Post-install stages consume the saved configuration without reading input again.
-* Multi-node mode now has complete Chinese and English menus and messages. VLESS Encryption is asked once at the first applicable VLESS node, while ML-DSA-65 is asked once at the first REALITY node. Pure HY2 configurations do not show unrelated VLESS Encryption prompts.
+* Multi-node mode now has complete Chinese and English menus and messages. mKCP always uses encryption. The other VLESS nodes share one optional encryption choice, while ML-DSA-65 is asked once at the first REALITY node. Pure HY2 configurations do not show unrelated VLESS Encryption prompts.
 * VLESS Encryption parameters are generated per inbound. A public Vision inbound with `fallbacks` keeps `decryption: "none"`, so its share link does not incorrectly include `encryption`; eligible VLESS inbounds still receive the parameter.
 * The ML-DSA-65 choice is persisted. Existing complete key pairs are reused, the server Seed is not printed in installation logs, and the client Verify value is included in REALITY share links.
 * The GitHub proxy choice is persisted for the Xray download stage. A standalone install command still prompts when no saved choice is available.
@@ -83,6 +83,26 @@
    6. If initial registration times out, the container may still be registering while routing stays off. Check `docker logs --tail 100 xray-script-warp`, then enable WARP again once ready. To cancel or retry an incomplete stop, confirm routing is off and run `bash service/docker.sh --disable-warp` in the installation directory.
 9. Version v2026.07.28 fixes Nginx CDN path drift, VLESS enc prompts on pure-HY2 multi-node setups, config generation after HY2 certificate failure, ACME email validation, current X25519 output parsing, continuation after service failures, and accidental script self-update downgrades.
 
+## Encrypted mKCP and XDNS
+
+Select mKCP in the single or multi-node menu, or run `bash "$HOME/Xray-script.sh" --mkcp`. Press Enter for ordinary seed mode or type `y` for XDNS. Both modes require a VLESS Encryption key pair. Recreate any plaintext mKCP nodes.
+
+1. Point an unproxied A or AAAA record for `ns.example.com` at the server’s public IP.
+2. Delegate `t.example.com` to `ns.example.com` with an NS record. The NS host must be outside the delegated subdomain. Allow inbound UDP 53 in the cloud firewall and make sure local DNS services do not occupy this port.
+3. Enter `t.example.com`. The script uses `dig` to check the parent’s delegation and verify that an NS address matches the server’s public IP. It stops if it cannot confirm this. No A record is required for the tunnel subdomain.
+4. Enter recursive resolvers for the client, for example `1.1.1.1,8.8.8.8` or `https://dns.google/dns-query`. The script generates the UUID and leaves system DNS unchanged. Only one XDNS listener can bind UDP 53.
+
+**Version safety** The installer still uses official releases. Both ends need support for the [`names` and `addrs` format](https://github.com/XTLS/Xray-core/blob/8822721443495f2e03a5eb468924d522b87d6b7d/infra/conf/transport_finalmask.go#L864-L965). Prefer a release containing [the server crash fix](https://github.com/XTLS/Xray-core/pull/7507). v26.10.21 and v26.11.9 lack the fix. The script cancels on affected versions unless you type `YES`. It probes for `alphabet` support automatically. For `tcp://` resolvers the client should also include [the TCP fix](https://github.com/XTLS/Xray-core/pull/7354).
+
+Import the `vless://` link with a [v2rayN build supporting `fm`](https://github.com/2dust/v2rayN/blob/c7d410653685b9a656335ac69690d40bf219d141/v2rayN/ServiceLib/Handler/Fmt/BaseFmt.cs#L79-L85). `security=none` means the transport omits TLS. The `encryption` parameter supplies VLESS Encryption. The share view includes the client JSON. To save only the JSON on the server, run
+
+```sh
+umask 077
+bash "$HOME/Xray-script.sh" --xdns-json > "$HOME/xdns-client.json"
+```
+
+Keep the link and JSON private. Copy the file securely to the client and run `xray run -c xdns-client.json` for a local SOCKS5 proxy at `127.0.0.1:10808`. With an older launcher, run `bash core/share.sh --xdns-json` from the installed script directory.
+
 ## Share Links
 
 Based on [VMessAEAD / VLESS 分享链接标准提案](https://github.com/XTLS/Xray-core/discussions/716) and [v2rayN](https://github.com/2dust/v2rayN). Modify links manually if other clients have compatibility issues.
@@ -100,8 +120,6 @@ In SNI configurations, CDN share links default Alpn to H2. For H3 requirements, 
 ## Usage
 
 v2026.10.28 fixes `bash: unknown option -- -`: the current upstream Xray installer no longer accepts `-u`. The installer is pinned to a commit and checked with SHA-256. Failed installs and version mismatches preserve the saved version and restore the binary backup. Update the management script and select “Install or reinstall nodes” again.
-
-mKCP and multi-node configurations containing mKCP now use the `mkcp-legacy` / `settings.value` format accepted by Xray v26.10.21. Share links read seeds from both current and historical configurations.
 
 This release also stops on failed downloads, removes shell re-evaluation from Nginx commands, restricts Xray configuration permissions, and preserves compiler security protections. New Cloudreve Web ports bind to `127.0.0.1:5212` for access through Nginx; existing container configurations require a manual port-binding change.
 
@@ -141,10 +159,6 @@ This release also stops on failed downloads, removes shell re-evaluation from Ng
   ```sh
   wget -O "${HOME}/Xray-script.sh" https://raw.githubusercontent.com/haiyan1301/Xray-script/main/install.sh && bash "${HOME}/Xray-script.sh"
   ```
-
-Developer checks: `python3 -m unittest discover -s tests -v`. Regression tests use temporary directories and a simulated installer; no root, network, or system service changes are required.
-
-Real-core checks: `python3 tests/check_core_configs.py --xray /path/to/xray`, with the official archive's `geoip.dat` and `geosite.dat` beside the binary. It generates and validates 11 configurations with `xray run -test` without starting a service.
 
 ## Script Interface
 

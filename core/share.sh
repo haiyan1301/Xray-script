@@ -32,6 +32,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)" # 项目根目录
 # 引入公共库
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
+source "${PROJECT_ROOT}/lib/mkcp.sh"
 
 # 定义配置文件和相关目录的路径
 readonly SCRIPT_CONFIG_DIR="${HOME}/.xray-script"              # 主配置文件目录
@@ -181,6 +182,8 @@ function get_common_config() {
     local inbound_index=$1 # 获取 inbound 索引参数
     local remote_host_override="${2:-}"
     local inbound_port
+    CLIENT_CONFIG[inbound_index]="${inbound_index}"
+    CLIENT_CONFIG[xdns_client]=''
 
     if [[ -n "${remote_host_override}" ]]; then
         CLIENT_CONFIG[remote_host]="${remote_host_override}"
@@ -240,9 +243,14 @@ function get_common_config() {
     # 只有服务端当前入口实际启用了 VLESS enc，客户端链接才携带
     # encryption。带 fallbacks 的 VLESS 入口与 decryption 不兼容。
     local inbound_decryption
+    CLIENT_CONFIG[mkcp_key_valid]=''
     inbound_decryption="$(echo "${XRAY_CONFIG}" | jq -r --argjson i "${inbound_index}" '.inbounds[$i].settings.decryption? // ""')"
     if [[ -n "${inbound_decryption}" && "${inbound_decryption}" != 'none' ]]; then
         CLIENT_CONFIG[vless_enc_encryption]="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEncryption // ""')"
+        if [[ "${CLIENT_CONFIG[type]}" == kcp && "${inbound_decryption}" == "$(jq -r '.xray.vlessEncDecryption // ""' <<<"${SCRIPT_CONFIG}")" ]] &&
+            valid_vless_key_pair "${inbound_decryption}" "${CLIENT_CONFIG[vless_enc_encryption]}"; then
+            CLIENT_CONFIG[mkcp_key_valid]=y
+        fi
     else
         CLIENT_CONFIG[vless_enc_encryption]=''
     fi
@@ -414,6 +422,15 @@ function show_client_config() {
         echo "network          : ${CLIENT_CONFIG[type]}"
         echo "security         : ${CLIENT_CONFIG[security]}"
         [[ -n "${CLIENT_CONFIG[hy2_cert_domain]}" ]] && echo "SNI              : ${CLIENT_CONFIG[hy2_cert_domain]}"
+    elif [[ "${protocol_tag,,}" == mkcp ]]; then
+        echo "uuid             : ${CLIENT_CONFIG[uuid]}"
+        echo "network          : kcp"
+        echo "encryption       : VLESS Encryption"
+        if [[ -n "${CLIENT_CONFIG[xdns_client]:-}" ]]; then
+            echo "finalmask        : XDNS"
+        else
+            echo "seed(mKCP)       : ${CLIENT_CONFIG[seed]}"
+        fi
     elif [[ "${protocol_tag,,}" == 'ss2022' ]]; then
         echo "method           : ${CLIENT_CONFIG[ss2022_method]}"
         echo "password (PSK)   : ${CLIENT_CONFIG[ss2022_password]}"
@@ -492,6 +509,52 @@ function get_share_link_component() {
     fi
 }
 
+# Only export the client-side mask. Match the persisted node against the
+# actual inbound before using its resolvers or attaching the public key.
+function build_xdns_client() {
+    local node streams stream fm mtu
+    node="$(jq -ce '
+        .xray | [if (.tag | ascii_downcase) == "multi" then .nodes[] else . end |
+            select((.tag | ascii_downcase) == "mkcp" and .xdns != null)] |
+        select(length == 1) | .[0] | select(.port == 53) | {uuid,xdns}
+    ' <<<"${SCRIPT_CONFIG}")" || return 1
+    streams="$(jq -c '.xdns' <<<"${node}" | xdns_tool streams)" || return 1
+    if ! jq -e --argjson i "${CLIENT_CONFIG[inbound_index]}" --argjson node "${node}" \
+            --argjson expected "${streams}" '
+        .inbounds[$i] | .port == 53 and .protocol == "vless" and
+        .settings.clients[0].id == $node.uuid and .streamSettings == $expected.server
+    ' <<<"${XRAY_CONFIG}" >/dev/null; then
+        return 1
+    fi
+    stream="$(jq -ce '.client' <<<"${streams}")" || return 1
+    fm="$(jq -ce '.finalmask' <<<"${stream}")" || return 1
+    mtu="$(jq -er '.kcpSettings.mtu' <<<"${stream}")" || return 1
+    SHARE_LINK_COMPONENT_MKCP="&headerType=none&mtu=${mtu}&fm=$(urlencode "${fm}")"
+    CLIENT_CONFIG[xdns_client]="$(jq -cn --argjson stream "${stream}" \
+        --arg address "${CLIENT_CONFIG[remote_host]}" --arg id "${CLIENT_CONFIG[uuid]}" \
+        --arg encryption "${CLIENT_CONFIG[vless_enc_encryption]}" '
+        {log:{loglevel:"warning"},
+         inbounds:[{listen:"127.0.0.1",port:10808,protocol:"socks",settings:{auth:"noauth",udp:true}}],
+         outbounds:[{protocol:"vless",settings:{address:$address,port:53,id:$id,encryption:$encryption},
+                     streamSettings:$stream}]}
+    ')" || return 1
+}
+
+function export_xdns_json() {
+    local index
+    index="$(jq -er '
+        [.inbounds | to_entries[] |
+         select(.value.streamSettings.finalmask.udp[0].type == "xdns") | .key] |
+        select(length == 1) | .[0]
+    ' <<<"${XRAY_CONFIG}")" || {
+        log_error "$(t '.handler.xdns.invalid_state')" >&2
+        return 1
+    }
+    get_common_config "${index}" || return 1
+    get_mkcp_share_link || return 1
+    jq -e '.' <<<"${CLIENT_CONFIG[xdns_client]}"
+}
+
 # =============================================================================
 # 函数名称: get_mkcp_share_link
 # 功能描述: 为 mKCP 网络传输类型生成完整的分享链接。
@@ -499,10 +562,25 @@ function get_share_link_component() {
 # 返回值: 无 (直接修改全局变量 SHARE_LINK)
 # =============================================================================
 function get_mkcp_share_link() {
-    require_client_fields 'mKCP' uuid seed || return 1
-    # 获取分享链接的各个组件
+    SHARE_LINK=''
+    if [[ "${CLIENT_CONFIG[mkcp_key_valid]:-}" != y ]] ||
+        ! valid_vless_public_key "${CLIENT_CONFIG[vless_enc_encryption]:-}"; then
+        log_error "$(t ".handler.xdns.keys_required")" >&2
+        return 1
+    fi
+    require_client_fields 'mKCP' uuid || return 1
     get_share_link_component || return 1
-    # 将 VLESS 基础部分、mKCP 参数部分和可选的 VLESS enc 拼接成完整链接，并显式指定 security=none 确保客户端解析兼容性
+    if [[ -n "${CLIENT_CONFIG[inbound_index]:-}" ]] &&
+        jq -e --argjson i "${CLIENT_CONFIG[inbound_index]}" '
+            any(.inbounds[$i].streamSettings.finalmask.udp[]?; .type == "xdns")
+        ' <<<"${XRAY_CONFIG}" >/dev/null; then
+        if [[ "${CLIENT_CONFIG[port]}" != 53 ]] || ! build_xdns_client; then
+            log_error "$(t '.handler.xdns.invalid_state')" >&2
+            return 1
+        fi
+    else
+        require_client_fields 'mKCP' seed || return 1
+    fi
     SHARE_LINK="${SHARE_LINK_COMPONENT_VLESS}&security=none${SHARE_LINK_COMPONENT_MKCP}${SHARE_LINK_COMPONENT_VLESS_ENC}"
 }
 
@@ -865,7 +943,11 @@ function show_config() {
 
     # 显示分享链接的二维码 (需要 qrencode 命令)
     echo -e "------------------ $(t ".${CUR_FILE}.qr") ------------------"
-    echo -e "${share_link}" | qrencode -t ansiutf8
+    printf '%s' "${share_link}" | qrencode -t ansiutf8 || log_warn "$(t '.share.qr_failed')" >&2
+    if [[ -n "${CLIENT_CONFIG[xdns_client]:-}" ]]; then
+        echo "------------------ $(t '.share.xdns_json') ------------------"
+        jq '.' <<<"${CLIENT_CONFIG[xdns_client]}"
+    fi
 
     # 打印分隔线结束
     echo -e "------------------------------------------------------"
@@ -970,6 +1052,10 @@ function main() {
 
     # 缓存 Xray 和脚本配置数据
     cache_json_data || return 1
+    if [[ "${1:-}" == --xdns-json ]]; then
+        export_xdns_json
+        return $?
+    fi
 
     config_tag="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.tag // "") | ascii_downcase')"
     [[ -n "${config_tag}" ]] || {
