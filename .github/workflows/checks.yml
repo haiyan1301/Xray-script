@@ -1,0 +1,27 @@
+name: Static checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell scripts
+        run: |
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+            shellcheck --severity=warning --exclude=SC1090,SC1091,SC2034,SC2155 "$script"
+          done < <(git ls-files -z '*.sh')
+      - name: Check JSON and Python syntax
+        run: |
+          while IFS= read -r -d '' path; do
+            jq empty "$path"
+          done < <(git ls-files -z '*.json')
+          python3 -m compileall -q lib
