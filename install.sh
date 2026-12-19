@@ -42,7 +42,7 @@ readonly SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_DIR}/config.json"
 # GitHub 仓库设置
 readonly SCRIPT_REPO_OWNER="haiyan1301"
 readonly SCRIPT_REPO_NAME="Xray-script"
-readonly SCRIPT_VERSION="v2026.12.19"
+readonly SCRIPT_VERSION="v2026.12.20"
 
 # --- 引入公共库 ---
 # install.sh 可能在项目下载之前运行，因此需要内联后备函数
@@ -585,6 +585,7 @@ function validate_xray_script_archive() {
         'lib/protocols.sh'
         'lib/mkcp.sh'
         'lib/xdns.py'
+        'lib/reality-cert.py'
         'lib/relay.sh'
         'lib/relay-menu.sh'
         'lib/relay-probe.py'
@@ -653,7 +654,7 @@ function validate_xray_script_archive() {
 
     # Parse production Python helpers without executing archive code or
     # creating bytecode. Test programs can require newer Python than runtime.
-    for relative_path in 'lib/relay-links.py' 'lib/relay-probe.py' 'lib/xdns.py'; do
+    for relative_path in 'lib/relay-links.py' 'lib/relay-probe.py' 'lib/xdns.py' 'lib/reality-cert.py'; do
         python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), filename=sys.argv[1])' \
             "${archive_root}/${relative_path}" >/dev/null 2>&1 || return 1
     done

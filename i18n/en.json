@@ -419,6 +419,11 @@
       "main_domain_missing": "Cannot reuse that certificate: no matching main domain record was found; aborting"
     },
     "mldsa": {
+      "checking": "Checking the certificate chains and TLS records for ML-DSA-65. Every remote SNI must pass.",
+      "short": "The certificate chain or TLS record is too short. Installation stopped. Choose another target.",
+      "unverified": "Could not verify the certificate chain or TLS 1.3 records. Installation stopped. Check connectivity, certificate trust and SNI.",
+      "invalid": "ML-DSA-65 validation failed. Installation stopped. Check the target, serverNames and script files.",
+      "checked": "ML-DSA-65 checks passed for every target/SNI pair ({count} total).",
       "prompt": "Enable ML-DSA-65 post-quantum signature verification? (y/N, default: N)",
       "generating": "Generating an ML-DSA-65 post-quantum key pair...",
       "generate_fail": "Failed to generate a complete ML-DSA-65 key pair; the existing configuration was not changed",
