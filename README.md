@@ -45,10 +45,11 @@
 * kcp(seed) 和 trojan(password) 默认与自填:
   * 随机生成(格式: cw-GEMDYgwIV3_g#)
   * 自定义输入
-* target 默认与自填:
-  * 随机在 serverNames.json 中获取
-  * 实现自填 target 的 TLSv1.3 与 H2 验证
-  * 实现自填 target 的 serverNames 自动获取
+* REALITY 目标域名（`target`）
+  * 留空时从 `config.json` 的 `target` 列表随机选择。自填域名会检查解析、TCP 443、TLS 1.3 和 X25519。没有预设 `serverNames` 时，仅使用该域名作为 SNI。
+  * 启用 ML-DSA-65 时，安装程序用每个 SNI 连接远端 `target:443`。按[官方要求](https://github.com/XTLS/Xray-docs-next/blob/3bb8619a1c4bbd57a9d1f27248f661756231daf1/docs/config/transports/reality.md#L130-L136)，服务端发送的证书链 DER 总长度必须 **大于 3500 字节**。可用 `xray tls ping -ip 目标IP SNI域名` 查看 `Pinging with SNI` 下的总长度。
+  * 脚本还会核对[当前 REALITY 实现](https://github.com/XTLS/REALITY/blob/4bb46b2afd8b4f1f082fbaccae34fd3c7a3f8973/conn.go#L551-L576)所需的 TLS 记录长度（含 5 字节记录头）。独立证书记录至少 3544 字节，合并握手记录至少 3662 字节（SHA-256）或 3678 字节（SHA-384）。
+  * 任一 SNI 长度不足、连接超时或证书验证失败，安装都会在保存配置前停止，保留完整 SNI 列表。使用本机 Nginx 的 SNI 复合模式跳过此检查。
 * shortId 默认与自填:
   * 随机生成(默认两个 shortId 例如: 01234567, 0123456789abcdef)
   * 实现自填 shortId

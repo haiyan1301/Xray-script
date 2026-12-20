@@ -1894,9 +1894,46 @@ function handler_reset_script_config() {
     esac
 }
 
+# Inspect the final target/serverNames selection before the first write.
+# SNI mode forwards to a local Nginx socket, even though its state has a target.
+function check_mldsa65_targets() {
+    local tag nodes result reason target sni total limit record required
+    local -a remote_tags=()
+    [[ "$(configured_mldsa65_enable)" == y ]] || return 0
+    for tag in "${!PROTOCOL_CAPS[@]}"; do
+        if [[ "${tag}" != sni ]] && protocol_uses_reality "${tag}"; then
+            remote_tags+=("${tag}")
+        fi
+    done
+    nodes="$(jq -ce --args '
+        .xray | [if (.tag | ascii_downcase) == "multi" then .nodes[] else . end |
+            (.tag | ascii_downcase) as $tag | select($ARGS.positional | index($tag)) |
+            {target, serverNames}]
+    ' "${remote_tags[@]}" <<<"${SCRIPT_CONFIG}")" || return 1
+    [[ "${nodes}" != '[]' ]] || return 0
+
+    log_info "$(t '.handler.mldsa.checking')" >&2
+    if ! result="$(python3 "${PROJECT_ROOT}/lib/reality-cert.py" <<<"${nodes}")" ||
+        [[ ! "${result}" =~ ^[1-9][0-9]*$ ]]; then
+        read -r reason target sni total limit record required <<<"${result}"
+        case "${reason}" in
+        short)
+            log_error "$(t '.handler.mldsa.short') target=${target}:443 SNI=${sni} DER=${total} B (> ${limit} B) TLS=${record} B (≥ ${required} B)" >&2
+            ;;
+        unverified)
+            log_error "$(t '.handler.mldsa.unverified') target=${target}:443 SNI=${sni}" >&2
+            ;;
+        *) log_error "$(t '.handler.mldsa.invalid')" >&2 ;;
+        esac
+        return 1
+    fi
+    log_info "$(t '.handler.mldsa.checked' | sed "s/{count}/${result}/g")" >&2
+}
+
 # Check a currently installed core before replacing any settings. On the first
 # installation handler_install gates the release before invoking the installer.
 function save_protocol_settings() {
+    check_mldsa65_targets || return 1
     if [[ -x "${XRAY_BIN_PATH}" ]]; then
         prepare_xdns_runtime y || return 1
     fi

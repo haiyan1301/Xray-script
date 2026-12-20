@@ -43,10 +43,11 @@
 * kcp(seed) and trojan(password) default/fill:
   * Random generation (format: cw-GEMDYgwIV3_g#)
   * Custom input
-* target default/fill:
-  * Random selection from serverNames.json
-  * TLSv1.3 and H2 validation for custom targets
-  * Automatic serverNames acquisition for custom targets
+* REALITY target selection
+  * Leave the target blank to choose a random entry from `target` in `config.json`. Custom domains go through DNS, TCP 443, TLS 1.3 and X25519 checks. Without a preset `serverNames` list, the domain itself is the only SNI.
+  * With ML-DSA-65 enabled, the installer connects to the remote `target:443` with each configured SNI. [Xray requires](https://github.com/XTLS/Xray-docs-next/blob/3bb8619a1c4bbd57a9d1f27248f661756231daf1/docs/config/transports/reality.md#L130-L136) the server's certificate chain to total **more than 3500 DER bytes**. To check this value, run `xray tls ping -ip TARGET_IP SNI_NAME` and look under `Pinging with SNI`.
+  * The installer also checks the TLS record size required by [the current REALITY implementation](https://github.com/XTLS/REALITY/blob/4bb46b2afd8b4f1f082fbaccae34fd3c7a3f8973/conn.go#L551-L576). Including the 5-byte header, a separate Certificate record needs at least 3544 bytes. A combined handshake record needs at least 3662 bytes with SHA-256 or 3678 with SHA-384.
+  * If any SNI falls short, times out or fails certificate verification, installation stops before saving settings. The full SNI list stays intact. SNI mode using local Nginx skips this check.
 * shortId default/fill:
   * Random generation (default two shortIds e.g.: 01234567, 0123456789abcdef)
   * Custom shortId input
