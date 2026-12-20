@@ -62,7 +62,9 @@ else
     function _os() {
         local os=""
         if [[ -f "/etc/debian_version" ]]; then
-            source /etc/os-release && os="${ID}"
+            if [[ -f "/etc/os-release" ]]; then
+                os="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${ID:-}")"
+            fi
             printf -- "%s" "${os}" && return
         fi
         if [[ -f "/etc/redhat-release" ]]; then
@@ -70,19 +72,38 @@ else
         fi
     }
     function _os_full() {
-        if [[ -f /etc/redhat-release ]]; then
-            awk '{print ($1,$3~/^[0-9]/?$3:$4)}' /etc/redhat-release && return
-        fi
+        local pretty=''
         if [[ -f /etc/os-release ]]; then
-            awk -F'[= "]' '/PRETTY_NAME/{print $3,$4,$5}' /etc/os-release && return
+            pretty="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${PRETTY_NAME:-}")"
+            if [[ -n "${pretty}" ]]; then
+                printf -- '%s\n' "${pretty}"
+                return
+            fi
+        fi
+        if [[ -f /etc/redhat-release ]]; then
+            head -n 1 /etc/redhat-release && return
         fi
         if [[ -f /etc/lsb-release ]]; then
             awk -F'[="]+' '/DESCRIPTION/{print $2}' /etc/lsb-release && return
         fi
     }
     function _os_ver() {
-        local main_ver
-        main_ver="$(_os_full | grep -oE '[0-9.]+')"
+        local main_ver=''
+        if [[ -f /etc/os-release ]]; then
+            main_ver="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${VERSION_ID:-}")"
+            if [[ "${main_ver}" =~ ^([0-9]+) ]]; then
+                printf -- "%s" "${BASH_REMATCH[1]}"
+                return
+            fi
+        fi
+        if [[ -f /etc/redhat-release ]]; then
+            main_ver="$(grep -oE '[0-9]+(\.[0-9]+)?' /etc/redhat-release | head -n 1)"
+            if [[ -n "${main_ver}" ]]; then
+                printf -- "%s" "${main_ver%%.*}"
+                return
+            fi
+        fi
+        main_ver="$(_os_full | grep -oE '[0-9]+(\.[0-9]+)?' | head -n 1)"
         printf -- "%s" "${main_ver%%.*}"
     }
     function write_config() {
@@ -289,7 +310,7 @@ function load_i18n() {
 # =============================================================================
 function _error() {
     # 用红色打印错误标题（全部写 stderr，与注释所述一致）
-    printf "${RED}[${I18N_DATA['error']}] ${NC}" >&2
+    printf '%b[%s] %b' "${RED}" "${I18N_DATA['error']}" "${NC}" >&2
     # 打印传入的错误消息
     printf -- "%s" "$@" >&2
     # 打印换行符
@@ -305,26 +326,33 @@ function _error() {
 # 返回值: 无 (如果不支持则调用 _error 退出)
 # =============================================================================
 function check_os() {
+    local os_name os_ver
+    os_name="$(_os)"
+    os_ver="$(_os_ver)"
     # 检查操作系统类型和版本（下限见 lib/common.sh 的 MIN_* 常量）
-    case "$(_os)" in
+    case "${os_name}" in
     # CentOS 系列
     centos)
         # 检查版本号是否大于等于 MIN_CENTOS
-        if [[ "$(_os_ver)" -lt "${MIN_CENTOS}" ]]; then
+        if [[ ! "${os_ver}" =~ ^[0-9]+$ ]] || ((os_ver < MIN_CENTOS)); then
             _error "${I18N_DATA['centos']}"
         fi
         ;;
     # Ubuntu 系列
     ubuntu)
         # 检查版本号是否大于等于 MIN_UBUNTU
-        if [[ "$(_os_ver)" -lt "${MIN_UBUNTU}" ]]; then
+        if [[ ! "${os_ver}" =~ ^[0-9]+$ ]] || ((os_ver < MIN_UBUNTU)); then
             _error "${I18N_DATA['ubuntu']}"
         fi
         ;;
     # Debian 系列
     debian)
+        # Debian testing/sid 无数字 VERSION_ID，/etc/debian_version 形如 trixie/sid
+        if [[ -z "${os_ver}" && -r /etc/debian_version ]] && grep -qi '/sid' /etc/debian_version; then
+            return 0
+        fi
         # 检查版本号是否大于等于 MIN_DEBIAN
-        if [[ "$(_os_ver)" -lt "${MIN_DEBIAN}" ]]; then
+        if [[ ! "${os_ver}" =~ ^[0-9]+$ ]] || ((os_ver < MIN_DEBIAN)); then
             _error "${I18N_DATA['debian']}"
         fi
         ;;
@@ -396,18 +424,17 @@ function install_dependencies() {
         packages+=("crontabs" "iproute" "procps-ng" "bind-utils")
         # 检查是否使用 dnf 包管理器 (较新版本)
         if cmd_exists "dnf"; then
-            # 使用 dnf 更新系统并安装软件包
-            dnf update -y || return 1
+            # 刷新仓库元数据并安装依赖（避免 dnf update 触发全系统升级）
+            dnf makecache || return 1
             dnf install -y dnf-plugins-core || return 1
-            dnf update -y || return 1
             for pkg in "${packages[@]}"; do
                 dnf install -y "${pkg}" || return 1
             done
         else
             # 使用 yum 包管理器 (较旧版本)
-            yum update -y || return 1
+            yum makecache || return 1
             yum install -y epel-release yum-utils || return 1
-            yum update -y || return 1
+            yum makecache || return 1
             for pkg in "${packages[@]}"; do
                 yum install -y "${pkg}" || return 1
             done
@@ -419,7 +446,7 @@ function install_dependencies() {
         # 更新包列表并安装软件包
         apt update -y || return 1
         for pkg in "${packages[@]}"; do
-            apt install -y "${pkg}" || return 1
+            DEBIAN_FRONTEND=noninteractive apt install -y "${pkg}" || return 1
         done
         ;;
     esac

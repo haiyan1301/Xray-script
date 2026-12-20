@@ -135,7 +135,8 @@ function start_network() (
     local gateway_sysctl_captured=0
     local forward_lan_to_tun_added=0
     local forward_tun_to_lan_added=0
-    local old_ip_forward='' old_rp_filter=''
+    local old_ip_forward='' old_rp_filter='' old_tun_rp_filter='' old_lan_rp_filter=''
+    local tun_sysctl="${TUN_NAME//./\/}" lan_sysctl="${LAN_INTERFACE//./\/}"
     local -a added_routes=()
     local -a removed_route_specs=()
     route_state_temp="$(mktemp "${ROUTE_STATE_FILE}.tmp.XXXXXX")" || return 1
@@ -171,6 +172,12 @@ function start_network() (
         if [[ "${gateway_sysctl_captured}" -eq 1 ]]; then
             sysctl -q -w "net.ipv4.ip_forward=${old_ip_forward}" || status=1
             sysctl -q -w "net.ipv4.conf.all.rp_filter=${old_rp_filter}" || status=1
+            if [[ "${old_tun_rp_filter}" == '1' && -e "/proc/sys/net/ipv4/conf/${tun_sysctl}/rp_filter" ]]; then
+                sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=${old_tun_rp_filter}" || status=1
+            fi
+            if [[ "${old_lan_rp_filter}" == '1' && -n "${lan_sysctl}" ]]; then
+                sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=${old_lan_rp_filter}" || status=1
+            fi
         fi
         if [[ "${gateway_state_created}" -eq 1 ]]; then
             rm -f -- "${STATE_FILE}" || status=1
@@ -236,16 +243,34 @@ function start_network() (
     if [[ "${MODE}" == "gateway" ]]; then
         old_ip_forward="$(sysctl -n net.ipv4.ip_forward)"
         old_rp_filter="$(sysctl -n net.ipv4.conf.all.rp_filter)"
+        old_tun_rp_filter="$(sysctl -n "net.ipv4.conf.${tun_sysctl}.rp_filter" 2>/dev/null || true)"
+        if [[ -n "${lan_sysctl}" ]]; then
+            old_lan_rp_filter="$(sysctl -n "net.ipv4.conf.${lan_sysctl}.rp_filter" 2>/dev/null || true)"
+        fi
         gateway_sysctl_captured=1
         if [[ ! -f "${STATE_FILE}" ]]; then
             {
                 echo "ip_forward=${old_ip_forward}"
                 echo "rp_filter=${old_rp_filter}"
+                if [[ "${old_tun_rp_filter}" == '1' ]]; then
+                    echo "tun_rp_filter=${old_tun_rp_filter}"
+                fi
+                if [[ "${old_lan_rp_filter}" == '1' ]]; then
+                    echo "lan_rp_filter=${old_lan_rp_filter}"
+                fi
             } >"${STATE_FILE}"
             gateway_state_created=1
         fi
         sysctl -q -w net.ipv4.ip_forward=1
         sysctl -q -w net.ipv4.conf.all.rp_filter=0
+        # Linux 生效值为 max(all.rp_filter, iface.rp_filter)；RHEL/CentOS 默认
+        # default.rp_filter=1，仅改 all 仍会在严格校验下丢弃经 TUN 转发的回包。
+        if [[ "${old_tun_rp_filter}" == '1' ]]; then
+            sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=0"
+        fi
+        if [[ "${old_lan_rp_filter}" == '1' && -n "${lan_sysctl}" ]]; then
+            sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=0"
+        fi
         add_forward_rules
     fi
     mv -fT -- "${route_state_temp}" "${ROUTE_STATE_FILE}"
@@ -255,6 +280,8 @@ function start_network() (
 
 function stop_network() {
     local cidr existing route_state_temp ip_forward='' rp_filter=''
+    local tun_rp_filter='' lan_rp_filter=''
+    local tun_sysctl="${TUN_NAME//./\/}" lan_sysctl="${LAN_INTERFACE//./\/}"
     local cleanup_status=0
     local -a remaining_routes=()
     remove_forward_rules
@@ -296,6 +323,12 @@ function stop_network() {
         # rp_filter 的合法取值是 0/1/2（2=松散反向路径校验），只恢复 0/1 会丢掉 2。
         if [[ "${rp_filter}" =~ ^[0-2]$ ]]; then
             sysctl -q -w "net.ipv4.conf.all.rp_filter=${rp_filter}" || restore_status=1
+        fi
+        if [[ "${tun_rp_filter}" =~ ^[0-2]$ && -e "/proc/sys/net/ipv4/conf/${tun_sysctl}/rp_filter" ]]; then
+            sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=${tun_rp_filter}" || restore_status=1
+        fi
+        if [[ "${lan_rp_filter}" =~ ^[0-2]$ && -n "${lan_sysctl}" ]]; then
+            sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=${lan_rp_filter}" || restore_status=1
         fi
         if [[ "${restore_status}" -eq 0 ]]; then
             rm -f "${STATE_FILE}"

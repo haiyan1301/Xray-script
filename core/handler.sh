@@ -660,12 +660,18 @@ function runtime_guard_preflight() {
         actual_snapshot="$(runtime_routing_snapshot "$(cat -- "${XRAY_CONFIG_PATH}")")" || actual_snapshot=''
         expected_snapshot="$(runtime_routing_snapshot "${expected}")" || return 1
         if [[ -n "${actual_snapshot}" && "${actual_snapshot}" != "${expected_snapshot}" ]]; then
-            for variant in 0 1; do
-                legacy_expected="$(runtime_guard_expected_runtime "${old_state}" "${variant}" 1)" || return 1
-                if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
-                    expected="${legacy_expected}"
-                    break
-                fi
+            local rule_order matched=0
+            for rule_order in 0 1; do
+                for variant in 0 1; do
+                    [[ "${rule_order}" -eq 0 && "${variant}" -eq 0 ]] && continue
+                    legacy_expected="$(runtime_guard_expected_runtime "${old_state}" "${variant}" "${rule_order}")" || return 1
+                    if [[ "$(runtime_routing_snapshot "${legacy_expected}")" == "${actual_snapshot}" ]]; then
+                        expected="${legacy_expected}"
+                        matched=1
+                        break
+                    fi
+                done
+                [[ "${matched}" -eq 1 ]] && break
             done
         fi
     fi
@@ -1028,17 +1034,43 @@ function validate_warp_listeners() {
     fi
 }
 
+# Reject a candidate port that collides with another enabled Xray listener.
+function validate_feature_port_conflict() {
+    local port="$1" role="${2:-xray}"
+    [[ -n "${port}" ]] || return 0
+    local conflict=''
+    if [[ "${role}" != 'lan' ]] &&
+        jq -e --argjson port "${port}" '(.xray.lan.enabled // 0) == 1 and ((.xray.lan.port // 0) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        conflict='LAN'
+    elif [[ "${role}" != 'reverse' ]] &&
+        jq -e --argjson port "${port}" '(.xray.reverse // 0) == 1 and ((.xray.reversePort // 8443) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        conflict='Reverse'
+    elif [[ "${role}" == 'reverse' ]] &&
+        jq -e --argjson port "${port}" '
+            ((.xray.port // 0) | tonumber?) == $port or
+            any(.xray.nodes[]?; ((.port // 0) | tonumber?) == $port)
+        ' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        conflict='Xray'
+    fi
+    if [[ -n "${conflict}" ]]; then
+        log_error "$(t ".${CUR_FILE}.port.conflict" | sed -e "s/{port}/${port}/g" -e "s/{feature}/${conflict}/g")" >&2
+        return 1
+    fi
+}
+
 function field_hook_port() {
     exec_check '--port' "${FIELD_VALUE}" || return 1
     [[ -n "${FIELD_VALUE}" ]] && FIELD_VALUE="$((10#${FIELD_VALUE}))"
-    validate_warp_port_choice "${FIELD_VALUE}" "${CONFIG_DATA[tag]:-}"
+    validate_warp_port_choice "${FIELD_VALUE}" "${CONFIG_DATA[tag]:-}" || return 1
+    validate_feature_port_conflict "${FIELD_VALUE}" xray
 }
 
 function field_hook_reverse_port() {
     FIELD_VALUE="${FIELD_VALUE:-8443}"
     exec_check '--port' "${FIELD_VALUE}" || return 1
     FIELD_VALUE="$((10#${FIELD_VALUE}))"
-    validate_warp_port_choice "${FIELD_VALUE}" reverse
+    validate_warp_port_choice "${FIELD_VALUE}" reverse || return 1
+    validate_feature_port_conflict "${FIELD_VALUE}" reverse
 }
 
 function field_hook_xhttp_mode() {
@@ -1207,7 +1239,7 @@ function read_multi_protocol_tag() {
     while true; do
         echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.select_protocol") ${node_index}" >&2
         print_multi_protocol_menu
-        printf "${YELLOW}[$(t '.title.tip')] ${NC} $(t ".menu.choose"): " >&2
+        printf '%b[%s] %b %s: ' "${YELLOW}" "$(t '.title.tip')" "${NC}" "$(t '.menu.choose')" >&2
         # EOF / stdin 关闭不能当作「回车选了默认协议」：返回非 0 让调用方中止。
         if ! IFS= read -r choose; then
             printf "\n" >&2
@@ -1259,7 +1291,8 @@ function generate_unique_multi_port() {
     fi
 
     while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}" ||
-        ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null; do
+        ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null ||
+        ! validate_feature_port_conflict "${port}" xray 2>/dev/null; do
         attempts=$((attempts + 1))
         if ((attempts >= 128)); then
             log_error 'Unable to generate an unused Xray port.' >&2
@@ -2491,6 +2524,18 @@ function handler_multi_xray_config() {
     merge_user_route_rules "${XRAY_RUNTIME_RULES}" || return 1
 
     local used_listen_ports=("${XRAY_API_PORT}")
+    local reserved_port=''
+    if [[ "$(jq -r '(.xray.reverse // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")" -eq 1 ]]; then
+        reserved_port="$(jq -r '.xray.reversePort // 8443' <<<"${SCRIPT_CONFIG}")"
+        [[ -n "${reserved_port}" ]] && used_listen_ports+=("${reserved_port}")
+    fi
+    if [[ "$(jq -r '(.xray.lan.enabled // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")" -eq 1 ]]; then
+        reserved_port="$(jq -r '.xray.lan.port // empty' <<<"${SCRIPT_CONFIG}")"
+        [[ -n "${reserved_port}" ]] && used_listen_ports+=("${reserved_port}")
+    fi
+    if [[ "${WARP_STATUS:-0}" -eq 1 ]]; then
+        used_listen_ports+=('40001')
+    fi
     local i
     for ((i = 0; i < node_count; i++)); do
         local configured_port
@@ -2987,9 +3032,30 @@ function handler_xray_config() {
     # Vision 防偷模式：在路由规则替换之后更新 anti-steal 相关配置
     # 确保 anti-steal-allow 的域名始终与当前 target/serverNames 一致
     if [[ "${CONFIG_TAG,,}" == 'vision' ]]; then
-        # 更新 anti-steal-in dokodemo-door 的目标地址
-        XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg addr "${TARGET_DOMAIN}" '
-            (.inbounds[] | select(.tag == "anti-steal-in")).settings.address = $addr
+        local anti_port=4431
+        local -a reserved_anti_ports=("${XRAY_PORT}" "${XRAY_API_PORT}")
+        local reserved_port=''
+        if [[ "$(jq -r '(.xray.reverse // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")" -eq 1 ]]; then
+            reserved_port="$(jq -r '.xray.reversePort // 8443' <<<"${SCRIPT_CONFIG}")"
+            [[ -n "${reserved_port}" ]] && reserved_anti_ports+=("${reserved_port}")
+        fi
+        if [[ "$(jq -r '(.xray.lan.enabled // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")" -eq 1 ]]; then
+            reserved_port="$(jq -r '.xray.lan.port // empty' <<<"${SCRIPT_CONFIG}")"
+            [[ -n "${reserved_port}" ]] && reserved_anti_ports+=("${reserved_port}")
+        fi
+        if [[ "${WARP_STATUS:-0}" -eq 1 ]]; then
+            reserved_anti_ports+=('40001')
+        fi
+        while port_in_list "${anti_port}" "${reserved_anti_ports[@]}"; do
+            anti_port=$((anti_port + 1))
+        done
+        # 更新 anti-steal-in dokodemo-door 的目标地址（仅当 4431 冲突时改用相邻空闲端口）
+        XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --arg addr "${TARGET_DOMAIN}" --argjson antiPort "${anti_port}" '
+            (.inbounds[] | select(.tag == "anti-steal-in")).settings.address = $addr |
+            if $antiPort != 4431 then
+                (.inbounds[] | select(.tag == "anti-steal-in")).port = $antiPort |
+                (.inbounds[] | select(.tag == "VLESS-Vision-REALITY")).streamSettings.realitySettings.dest = ("127.0.0.1:" + ($antiPort | tostring))
+            else . end
         ')"
         # 更新 anti-steal-allow 路由规则的域名列表（与 serverNames 保持一致）
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson domains "${SERVER_NAMES}" '
@@ -4048,7 +4114,7 @@ function read_current_crontab() {
 
     command -v crontab >/dev/null 2>&1 || return 1
     error_file="$(mktemp)" || return 1
-    if output="$(crontab -l 2>"${error_file}")"; then
+    if output="$(LC_ALL=C crontab -l 2>"${error_file}")"; then
         rm -f -- "${error_file}"
         printf '%s' "${output}"
         return 0
@@ -4847,6 +4913,108 @@ function handler_xray_version() {
     write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
 }
 
+function cleanup_stale_xray_firewall_rules() {
+    local config_tag cdn_backend xray_port expected_keys='[]'
+    local nodes node_count i node node_tag node_port transports transport
+    local stale_rules active_rules rule port protocol transfer_feature still_used already_tracked
+    local kept_rules='[]' had_failure=0 updated_config
+
+    config_tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+    [[ -n "${config_tag}" ]] || return 0
+    cdn_backend="$(get_cdn_backend)"
+
+    if [[ "${config_tag,,}" == 'multi' ]]; then
+        nodes="$(jq -c '.xray.nodes // []' <<<"${SCRIPT_CONFIG}")" || return 1
+        node_count="$(jq 'length' <<<"${nodes}")" || return 1
+        for ((i = 0; i < node_count; i++)); do
+            node="$(jq -c --argjson i "${i}" '.[$i]' <<<"${nodes}")" || return 1
+            node_tag="$(jq -r '.tag | ascii_downcase' <<<"${node}")" || return 1
+            node_port="$(jq -r '.port' <<<"${node}")" || return 1
+            transports="$(protocol_firewall_transports "${node_tag}")"
+            while IFS= read -r transport; do
+                [[ -n "${transport}" ]] || continue
+                expected_keys="$(jq --arg f "node:${node_tag}" --argjson p "${node_port}" --arg proto "${transport}" \
+                    '. + [{feature:$f,port:$p,protocol:$proto}]' <<<"${expected_keys}")" || return 1
+            done <<<"${transports}"
+        done
+    elif [[ "${config_tag,,}" == 'cdn' && "${cdn_backend}" == 'xray' ]]; then
+        expected_keys='[{"feature":"xray","port":443,"protocol":"tcp"}]'
+    elif protocol_uses_nginx "${config_tag}" "${cdn_backend}"; then
+        # Nginx 前置模式（SNI / CDN-nginx）仍需 80/443，避免切换协议时误关入口端口。
+        expected_keys='[{"feature":"xray","port":443,"protocol":"tcp"},{"feature":"xray","port":443,"protocol":"udp"},{"feature":"xray","port":80,"protocol":"tcp"}]'
+    else
+        xray_port="$(jq -r '.xray.port // empty' <<<"${SCRIPT_CONFIG}")" || return 1
+        if [[ -n "${xray_port}" ]]; then
+            transports="$(protocol_firewall_transports "${config_tag}")"
+            while IFS= read -r transport; do
+                [[ -n "${transport}" ]] || continue
+                expected_keys="$(jq --arg f 'xray' --argjson p "${xray_port}" --arg proto "${transport}" \
+                    '. + [{feature:$f,port:$p,protocol:$proto}]' <<<"${expected_keys}")" || return 1
+            done <<<"${transports}"
+        fi
+    fi
+
+    stale_rules="$(jq -c --argjson expected "${expected_keys}" '
+        [(.xray.firewallRules // [])[] as $rule |
+            select(($rule.feature == "xray" or ($rule.feature | startswith("node:"))) and
+                (any($expected[]; .feature == $rule.feature and .port == $rule.port and .protocol == $rule.protocol) | not)) |
+            $rule]
+    ' <<<"${SCRIPT_CONFIG}")" || return 1
+    [[ "${stale_rules}" != '[]' ]] || return 0
+
+    active_rules="$(jq -c --argjson stale "${stale_rules}" '
+        [(.xray.firewallRules // [])[] as $rule |
+            select(any($stale[];
+                .feature == $rule.feature and .backend == $rule.backend and
+                .port == $rule.port and .protocol == $rule.protocol
+            ) | not) |
+            $rule]
+    ' <<<"${SCRIPT_CONFIG}")" || return 1
+
+    while IFS= read -r rule; do
+        [[ -n "${rule}" ]] || continue
+        port="$(jq -r '.port' <<<"${rule}")" || {
+            had_failure=1
+            kept_rules="$(jq --argjson r "${rule}" '. + [$r]' <<<"${kept_rules}")" || true
+            continue
+        }
+        protocol="$(jq -r '.protocol' <<<"${rule}")" || {
+            had_failure=1
+            kept_rules="$(jq --argjson r "${rule}" '. + [$r]' <<<"${kept_rules}")" || true
+            continue
+        }
+        transfer_feature="$(jq -r --argjson p "${port}" --arg proto "${protocol}" \
+            '([.[] | select(.port == $p and .protocol == $proto)][0].feature) // ""' <<<"${expected_keys}")" || transfer_feature=''
+        if [[ -n "${transfer_feature}" ]]; then
+            already_tracked="$(jq --arg f "${transfer_feature}" --argjson p "${port}" --arg proto "${protocol}" \
+                'any(.[]; .feature == $f and .port == $p and .protocol == $proto)' <<<"${active_rules}")" || already_tracked='false'
+            if [[ "${already_tracked}" != 'true' ]]; then
+                kept_rules="$(jq --argjson r "${rule}" --arg f "${transfer_feature}" '. + [($r | .feature = $f)]' <<<"${kept_rules}")" || true
+            fi
+            continue
+        fi
+        still_used="$(jq --argjson p "${port}" --arg proto "${protocol}" \
+            'any(.[]; .port == $p and .protocol == $proto)' <<<"${active_rules}")" || still_used='true'
+        if [[ "${still_used}" == 'true' ]]; then
+            continue
+        fi
+        if ! firewall_rule_remove "${rule}"; then
+            had_failure=1
+            kept_rules="$(jq --argjson r "${rule}" '. + [$r]' <<<"${kept_rules}")" || true
+        fi
+    done < <(jq -c '.[]' <<<"${stale_rules}")
+
+    updated_config="$(jq --argjson active "${active_rules}" --argjson kept "${kept_rules}" '
+        .xray.firewallRules = (($active + $kept) | unique_by([.feature,.port,.protocol]))
+    ' <<<"${SCRIPT_CONFIG}")" || return 1
+    if [[ "${updated_config}" != "${SCRIPT_CONFIG}" ]]; then
+        SCRIPT_CONFIG="${updated_config}"
+        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+        runtime_guard_refresh_script_digest
+    fi
+    return "${had_failure}"
+}
+
 # =============================================================================
 # 函数名称: handler_change_xray_port
 # 功能描述: 修改 Xray 端口配置。
@@ -4881,13 +5049,17 @@ function handler_change_xray_port() {
     *)
         # 输入为空，则使用默认端口
         XRAY_PORT="${CONFIG_DATA['port']:-${XRAY_PORT}}"
+        validate_feature_port_conflict "${XRAY_PORT}" xray || return 1
         ;;
     esac
 
     # 更新脚本配置中的 Xray 端口
     previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || return 1
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson port "${XRAY_PORT}" '.xray.port = $port')" || return 1
-    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"
+    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" || return 1
+    if ! cleanup_stale_xray_firewall_rules; then
+        log_warn 'Failed to remove stale firewall rules after port change.' >&2
+    fi
 }
 
 function xray_binary_version_matches() {
@@ -5325,6 +5497,39 @@ function handler_purge() {
             log_warn "$(t ".${CUR_FILE}.purge.warp_fail")" >&2
         fi
     fi
+
+    # 同样尽力清理 Xray 相关的受管计划任务（GeoData / HY2 IP 续签），保留其它 crontab 内容。
+    if ! cleanup_xray_managed_crons; then
+        log_warn 'Failed to clean up managed Xray cron jobs.' >&2
+    fi
+}
+
+function cleanup_xray_managed_crons() {
+    local current_crontab='' rendered_crontab='' line
+    local removed=0 cron_cmd="${GEODATA_PATH}"
+
+    cmd_exists crontab || return 0
+    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v cron_cmd '%q' "${GEODATA_PATH}"
+    fi
+    current_crontab="$(read_current_crontab)" || return 1
+    [[ -n "${current_crontab}" ]] || return 0
+
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" == *"${GEODATA_PATH}"* || "${line}" == *"${cron_cmd}"* ]] ||
+            is_managed_hy2_ip_cron_line "${line}"; then
+            removed=1
+            continue
+        fi
+        rendered_crontab+="${line}"$'\n'
+    done <<<"${current_crontab}"
+
+    [[ "${removed}" -eq 1 ]] || return 0
+    if [[ -n "${rendered_crontab}" ]]; then
+        printf '%s' "${rendered_crontab}" | crontab - || return 1
+    else
+        printf '' | crontab - || return 1
+    fi
 }
 
 # =============================================================================
@@ -5557,7 +5762,11 @@ function handler_traffic() {
 function handler_geodata_cron() {
     local IS_QUICK="${1:-0}" # 获取快速模式参数，默认为 0
     local XRAY_STATUS=''
-    local current_crontab='' filtered_crontab=''
+    local current_crontab='' filtered_crontab='' cron_cmd="${GEODATA_PATH}"
+
+    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v cron_cmd '%q' "${GEODATA_PATH}"
+    fi
 
     # 从脚本配置中检查 Xray 状态 (版本)
     XRAY_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')" || return 1
@@ -5566,11 +5775,20 @@ function handler_geodata_cron() {
         current_crontab="$(read_current_crontab)" || return 1
         # 如果非快速模式且 cron 已存在，则移除
         if [[ "${IS_QUICK}" == "0" ]] &&
-            printf '%s\n' "${current_crontab}" | grep -Fq -- "${GEODATA_PATH}"; then
+            { printf '%s\n' "${current_crontab}" | grep -Fq -- "${GEODATA_PATH}" ||
+                printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; }; then
             # 移除现有的 GeoData Cron 任务
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${GEODATA_PATH}" || true)"
-            printf '%s\n' "${filtered_crontab}" | sed '/^$/d' | crontab - || return 1
+            if [[ "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${cron_cmd}" || true)"
+            fi
+            if [[ -n "${filtered_crontab}" ]]; then
+                printf '%s\n' "${filtered_crontab}" | crontab - || return 1
+            else
+                printf '' | crontab - || return 1
+            fi
             # 打印关闭 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.geodata.close_cron")" >&2
         else
@@ -5579,11 +5797,17 @@ function handler_geodata_cron() {
             # 先更新 GeoData，失败时保持原有 Cron 状态不变。
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.geodata.update")" >&2
             "${GEODATA_PATH}" || return 1
-            # 添加新的 GeoData Cron 任务 (每天 6:30 执行)
+            # 添加新的 GeoData Cron 任务 (每天 6:30 执行)，仅替换脚本自身条目，保留其余 crontab 内容
+            filtered_crontab="$(printf '%s\n' "${current_crontab}" |
+                grep -Fv -- "${GEODATA_PATH}" || true)"
+            if [[ "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${cron_cmd}" || true)"
+            fi
             {
-                [[ -n "${current_crontab}" ]] && printf '%s\n' "${current_crontab}"
-                printf '%s\n' "30 6 * * * ${GEODATA_PATH} >/dev/null 2>&1"
-            } | awk 'NF && !seen[$0]++' | crontab - || return 1
+                [[ -n "${filtered_crontab}" ]] && printf '%s\n' "${filtered_crontab}"
+                printf '%s\n' "30 6 * * * ${cron_cmd} >/dev/null 2>&1"
+            } | crontab - || return 1
             # 打印已开启 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.geodata.open_cron")" >&2
         fi
@@ -6062,25 +6286,42 @@ function handler_nginx_cron() {
     local NGINX_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.version')"
     # 如果 Nginx 已安装
     if [[ -n "${NGINX_STATUS}" ]]; then
-        local current_crontab filtered_crontab
+        local current_crontab filtered_crontab cron_cmd="${NGINX_PATH}"
+        if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+            printf -v cron_cmd '%q' "${NGINX_PATH}"
+        fi
         current_crontab="$(read_current_crontab)" || return 1
         # 检查是否存在 Nginx 更新的 Cron 任务
-        if printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}"; then
+        if printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}" ||
+            printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; then
             # 移除现有的 Nginx Cron 任务
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${NGINX_PATH}" || true)"
-            printf '%s\n' "${filtered_crontab}" | sed '/^$/d' | crontab - ||
-                return 1
+            if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${cron_cmd}" || true)"
+            fi
+            if [[ -n "${filtered_crontab}" ]]; then
+                printf '%s\n' "${filtered_crontab}" | crontab - || return 1
+            else
+                printf '' | crontab - || return 1
+            fi
             # 打印关闭 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.nginx.close_cron")" >&2
         else
             # 设置 nginx.sh 脚本为可执行
             chmod a+x "${NGINX_PATH}" || return 1
-            # 添加新的 Nginx 更新 Cron 任务 (每天 3:00 执行)
+            # 添加新的 Nginx 更新 Cron 任务 (每天 3:00 执行)，仅替换脚本自身条目，保留其余 crontab 内容
+            filtered_crontab="$(printf '%s\n' "${current_crontab}" |
+                grep -Fv -- "${NGINX_PATH}" || true)"
+            if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${cron_cmd}" || true)"
+            fi
             {
-                [[ -n "${current_crontab}" ]] && printf '%s\n' "${current_crontab}"
-                printf '%s\n' "0 3 * * * ${NGINX_PATH} --update >/dev/null 2>&1"
-            } | awk 'NF && !seen[$0]++' | crontab - || return 1
+                [[ -n "${filtered_crontab}" ]] && printf '%s\n' "${filtered_crontab}"
+                printf '%s\n' "0 3 * * * ${cron_cmd} --update >/dev/null 2>&1"
+            } | crontab - || return 1
             # 打印开启 Cron 任务的提示
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.nginx.open_cron")" >&2
         fi
@@ -6088,14 +6329,24 @@ function handler_nginx_cron() {
 }
 
 function handler_disable_nginx_cron() {
-    local current_crontab filtered_crontab
+    local current_crontab filtered_crontab cron_cmd="${NGINX_PATH}"
 
+    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v cron_cmd '%q' "${NGINX_PATH}"
+    fi
     cmd_exists crontab || return 0
     current_crontab="$(read_current_crontab)" || return 1
-    printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}" || return 0
+    if ! printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}" &&
+        ! printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; then
+        return 0
+    fi
 
     filtered_crontab="$(printf '%s\n' "${current_crontab}" |
         grep -Fv -- "${NGINX_PATH}" || true)"
+    if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+        filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+            grep -Fv -- "${cron_cmd}" || true)"
+    fi
     if [[ -n "${filtered_crontab}" ]]; then
         printf '%s\n' "${filtered_crontab}" | crontab - || return 1
     else
@@ -8186,6 +8437,11 @@ function main() {
         fi
         ;;
     --cleanup-cdn-down) handler_cleanup_stale_cdn_down "$@" ;;
+    --cleanup-stale-firewall)
+        runtime_guard_acquire_lock || return 1
+        SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        cleanup_stale_xray_firewall_rules
+        ;;
     --release-managed-nginx) handler_nginx_stop ;;
     --recover-runtime) handler_recover_runtime_services "$@" ;; # 按当前运行配置恢复服务
     --deploy-acme-certificate) handler_deploy_acme_certificate "$@" ;;

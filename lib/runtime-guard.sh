@@ -180,15 +180,23 @@ function runtime_guard_disarm() {
 # Keep the descriptor open for the complete operation, including restart and
 # rollback. Do not remove the lock file: replacing its inode defeats flock.
 function runtime_guard_acquire_lock() {
-    [[ -z "${_XRAY_RUNTIME_GUARD_LOCK_FD:-}" ]] || return 0
+    [[ -z "${_XRAY_RUNTIME_GUARD_LOCK_FD:-}" && "${_XRAY_RUNTIME_GUARD_LOCK_INHERITED:-0}" != 1 ]] || return 0
     command -v flock >/dev/null 2>&1 || {
         runtime_guard_error 'flock is required to serialize configuration changes / 需要 flock 串行执行配置修改'
         return 1
     }
+    local lock_file="${SCRIPT_CONFIG_PATH}.operation.lock"
+    local inherited_fd="${_XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD:-}"
+    if [[ "${inherited_fd}" =~ ^[0-9]+$ ]] && ((inherited_fd >= 3)) &&
+        [[ -e "/proc/$$/fd/${inherited_fd}" && "/proc/$$/fd/${inherited_fd}" -ef "${lock_file}" ]] &&
+        flock -n "${inherited_fd}" 2>/dev/null; then
+        _XRAY_RUNTIME_GUARD_LOCK_INHERITED=1
+        return 0
+    fi
     local previous_umask
     previous_umask="$(umask)"
     umask 077
-    exec {_XRAY_RUNTIME_GUARD_LOCK_FD}>"${SCRIPT_CONFIG_PATH}.operation.lock"
+    exec {_XRAY_RUNTIME_GUARD_LOCK_FD}>"${lock_file}"
     local status=$?
     umask "${previous_umask}"
     [[ "${status}" -eq 0 ]] || return 1
@@ -201,6 +209,9 @@ function runtime_guard_acquire_lock() {
 }
 
 function runtime_guard_release_lock() {
+    if [[ "${_XRAY_RUNTIME_GUARD_LOCK_INHERITED:-0}" == 1 ]]; then
+        unset _XRAY_RUNTIME_GUARD_LOCK_INHERITED
+    fi
     [[ -n "${_XRAY_RUNTIME_GUARD_LOCK_FD:-}" ]] || return 0
     flock -u "${_XRAY_RUNTIME_GUARD_LOCK_FD}"
     exec {_XRAY_RUNTIME_GUARD_LOCK_FD}>&-

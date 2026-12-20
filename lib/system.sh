@@ -31,7 +31,9 @@ function cmd_exists() {
 function _os() {
     local os=""
     if [[ -f "/etc/debian_version" ]]; then
-        source /etc/os-release && os="${ID}"
+        if [[ -f "/etc/os-release" ]]; then
+            os="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${ID:-}")"
+        fi
         printf -- "%s" "${os}" && return
     fi
     if [[ -f "/etc/redhat-release" ]]; then
@@ -47,11 +49,16 @@ function _os() {
 # 返回值: 完整的操作系统版本信息 (echo 输出)
 # =============================================================================
 function _os_full() {
-    if [[ -f /etc/redhat-release ]]; then
-        awk '{print ($1,$3~/^[0-9]/?$3:$4)}' /etc/redhat-release && return
-    fi
+    local pretty=''
     if [[ -f /etc/os-release ]]; then
-        awk -F'[= "]' '/PRETTY_NAME/{print $3,$4,$5}' /etc/os-release && return
+        pretty="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${PRETTY_NAME:-}")"
+        if [[ -n "${pretty}" ]]; then
+            printf -- '%s\n' "${pretty}"
+            return
+        fi
+    fi
+    if [[ -f /etc/redhat-release ]]; then
+        head -n 1 /etc/redhat-release && return
     fi
     if [[ -f /etc/lsb-release ]]; then
         awk -F'[="]+' '/DESCRIPTION/{print $2}' /etc/lsb-release && return
@@ -65,7 +72,21 @@ function _os_full() {
 # 返回值: 操作系统的主版本号 (echo 输出)
 # =============================================================================
 function _os_ver() {
-    local main_ver
-    main_ver="$(_os_full | grep -oE '[0-9.]+')"
+    local main_ver=''
+    if [[ -f /etc/os-release ]]; then
+        main_ver="$(source /etc/os-release 2>/dev/null && printf -- '%s' "${VERSION_ID:-}")"
+        if [[ "${main_ver}" =~ ^([0-9]+) ]]; then
+            printf -- "%s" "${BASH_REMATCH[1]}"
+            return
+        fi
+    fi
+    if [[ -f /etc/redhat-release ]]; then
+        main_ver="$(grep -oE '[0-9]+(\.[0-9]+)?' /etc/redhat-release | head -n 1)"
+        if [[ -n "${main_ver}" ]]; then
+            printf -- "%s" "${main_ver%%.*}"
+            return
+        fi
+    fi
+    main_ver="$(_os_full | grep -oE '[0-9]+(\.[0-9]+)?' | head -n 1)"
     printf -- "%s" "${main_ver%%.*}"
 }

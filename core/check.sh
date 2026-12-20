@@ -35,9 +35,9 @@ PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin:/snap/bi
 export PATH
 
 # 获取当前脚本的目录、文件名（不含扩展名）和项目根目录的绝对路径
-readonly CUR_DIR="$(cd -P -- "$(dirname -- "$0")" && pwd -P)" # 当前脚本所在目录
-readonly CUR_FILE="$(basename "$0" | sed 's/\..*//')"         # 当前脚本文件名 (不含扩展名)
-readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)" # 项目根目录
+readonly CUR_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" # 当前脚本所在目录
+readonly CUR_FILE="$(basename "${BASH_SOURCE[0]}" | sed 's/\..*//')"         # 当前脚本文件名 (不含扩展名)
+readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"                # 项目根目录
 
 # 复用公共的 IPv4/IPv6 语法校验器；本脚本仍保持可独立执行。
 source "${PROJECT_ROOT}/lib/common.sh"
@@ -84,13 +84,34 @@ declare LANG_PARAM='' # (未在脚本中实际使用，可能是预留)
 # 返回值: 0-解析成功 1-解析失败或无记录
 # =============================================================================
 function resolve_domain() {
-    # 使用 dig +short 命令解析域名，并将输出通过管道传递给 grep
-    # 如果 grep 能在输出中找到至少一个 '.' 字符（通常是 IP 地址的一部分），则返回 0
-    # 否则返回 1
-    if dig +short "$1" | grep -q '.'; then
-        return 0
+    local domain="$1"
+    local line='' resolved=''
+
+    # 同时检查 A 与 AAAA 记录，并对每行校验是否为合法 IP 字面量，
+    # 避免 dig 报错信息（如 `;; connection timed out.`）或仅 IPv6 域名导致误判。
+    resolved="$(
+        dig +short "${domain}" +time=3 +tries=1 2>/dev/null
+        dig +short AAAA "${domain}" +time=3 +tries=1 2>/dev/null
+    )"
+    while IFS= read -r line; do
+        [[ -z "${line}" ]] && continue
+        if valid_ip_literal "${line}"; then
+            return 0
+        fi
+    done <<<"${resolved}"
+    return 1
+}
+
+function _normalize_ipv6() {
+    local ip="$1"
+    local normalized=''
+    if command -v python3 &>/dev/null; then
+        normalized="$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv6Address(sys.argv[1]).compressed)' "${ip}" 2>/dev/null)" || true
+    fi
+    if [[ -n "${normalized}" ]]; then
+        printf '%s\n' "${normalized}"
     else
-        return 1
+        printf '%s\n' "${ip,,}"
     fi
 }
 
@@ -118,14 +139,29 @@ function dns_resolution() {
 
     local resolved=0 # 初始化标志变量，表示是否匹配
 
-    # 解析域名的 IPv4 和 IPv6 记录
-    local actual_ipv4="$(dig +short "${domain}")"
-    local actual_ipv6="$(dig +short AAAA "${domain}")"
+    # 解析域名的 IPv4 和 IPv6 记录（限制单次查询超时，防止 DNS 不可达时长时间挂起）
+    local actual_ipv4="$(dig +short "${domain}" +time=3 +tries=1 2>/dev/null)"
+    local actual_ipv6="$(dig +short AAAA "${domain}" +time=3 +tries=1 2>/dev/null)"
 
     # 检查解析到的 IPv4 是否包含服务器的 IPv4
     if [[ -n "${expected_ipv4}" ]] && grep -Fxq "${expected_ipv4}" <<<"${actual_ipv4}"; then resolved=1; fi
-    # 检查解析到的 IPv6 是否包含服务器的 IPv6
-    if [[ -n "${expected_ipv6}" ]] && grep -Fxq "${expected_ipv6}" <<<"${actual_ipv6}"; then resolved=1; fi
+    # 检查解析到的 IPv6 是否包含服务器的 IPv6（忽略大小写及零压缩表示差异）
+    if [[ ${resolved} -eq 0 && -n "${expected_ipv6}" ]]; then
+        if grep -Fixq "${expected_ipv6}" <<<"${actual_ipv6}"; then
+            resolved=1
+        else
+            local expected_v6_norm line
+            expected_v6_norm="$(_normalize_ipv6 "${expected_ipv6}")"
+            while IFS= read -r line; do
+                [[ -z "${line}" ]] && continue
+                valid_ipv6_literal "${line}" || continue
+                if [[ "$(_normalize_ipv6 "${line}")" == "${expected_v6_norm}" ]]; then
+                    resolved=1
+                    break
+                fi
+            done <<<"${actual_ipv6}"
+        fi
+    fi
 
     # 根据 resolved 标志返回结果
     [[ ${resolved} -eq 1 ]]
@@ -141,10 +177,12 @@ function dns_resolution() {
 # 返回值: 0-连接成功 1-连接失败 (由 /dev/tcp 操作的退出码决定)
 # =============================================================================
 function test_tcp_connection() {
-    # 尝试打开到 host:port 的 TCP 连接，将输出重定向到 /dev/null
-    # 成功则返回 0，失败（如连接被拒绝、超时）则返回非 0
-    # 让 /dev/tcp 操作直接成为函数的最终状态，避免额外读取和转发 `$?`。
-    echo >/dev/tcp/"$1"/"$2" 2>/dev/null
+    # 尝试打开到 host:port 的 TCP 连接，限制超时避免目标丢包时阻塞两分钟以上。
+    if command -v timeout &>/dev/null; then
+        timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null
+    else
+        echo >/dev/tcp/"$1"/"$2" 2>/dev/null
+    fi
 }
 
 # =============================================================================
@@ -156,10 +194,13 @@ function test_tcp_connection() {
 # 注意: 会过滤掉空字节 (\0)
 # =============================================================================
 function get_tls_info() {
-    # 向域名的 443 端口发起 TLS 1.3 连接请求，并指定 ALPN 为 h2
-    # 使用 echo QUIT 发送退出命令，stdbuf -oL 确保输出行缓冲
-    # 2>&1 将错误输出合并到标准输出，tr -d '\0' 过滤掉空字节
-    echo QUIT | stdbuf -oL openssl s_client -connect "${1}:443" -tls1_3 -alpn h2 2>&1 | tr -d '\0'
+    # 向域名的 443 端口发起 TLS 1.3 连接请求，显式携带 SNI (-servername) 并指定 ALPN 为 h2，
+    # 限制超时避免对端不回应时挂死；2>&1 合并输出并用 tr -d '\0' 过滤空字节。
+    local -a cmd=(stdbuf -oL openssl s_client -connect "${1}:443" -servername "${1}" -tls1_3 -alpn h2)
+    if command -v timeout &>/dev/null; then
+        cmd=(timeout 10 "${cmd[@]}")
+    fi
+    echo QUIT | "${cmd[@]}" 2>&1 | tr -d '\0'
 }
 
 # =============================================================================
@@ -265,6 +306,12 @@ function check_uuid() {
 
     # 如果 UUID 不符合标准格式，则认为是有效的字符串（可能表示使用普通字符串）
     if ! [[ "${uuid}" =~ $UUID_REGEX ]]; then
+        # Xray 的 `xray uuid -i`（uuid.ParseString）限制非标准 UUID 字符串不得超过 30 字节 (UTF-8)
+        local LC_ALL=C
+        if ((${#uuid} > 30)); then
+            _fail "$(t ".${CUR_FILE}.uuid.too_long")${uuid}"
+            return 1
+        fi
         _pass "$(t ".${CUR_FILE}.uuid.string")${uuid}"
         return 0
     fi
@@ -604,7 +651,7 @@ function check_xray_version_exists() {
     local version_url="https://github.com/XTLS/Xray-core/releases/tag/v${version#*v}"
 
     # 使用 curl 获取页面的 HTTP 状态码
-    local status_code=$(curl -L -o /dev/null -s -w '%{http_code}\n' "$version_url")
+    local status_code=$(curl -L --connect-timeout 10 --max-time 20 -o /dev/null -s -w '%{http_code}\n' "$version_url")
 
     # 检查状态码是否为 200 (OK)
     if [[ "$status_code" == "200" ]]; then

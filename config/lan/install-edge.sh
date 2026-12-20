@@ -10,6 +10,10 @@ readonly UNIT_FILE="/etc/systemd/system/xray-lan.service"
 
 function uninstall_edge() {
     systemctl disable --now xray-lan.service 2>/dev/null || true
+    # 服务此前已停止或启动失败时 ExecStopPost 不会触发，卸载前显式清理残留路由/防火墙/sysctl。
+    if [[ -x "${NET_SCRIPT}" && -r "${INSTALL_DIR}/site.json" ]]; then
+        "${NET_SCRIPT}" stop || true
+    fi
     rm -f "${UNIT_FILE}" "${NET_SCRIPT}"
     rm -rf "${INSTALL_DIR}"
     systemctl daemon-reload

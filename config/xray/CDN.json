@@ -88,7 +88,15 @@
           "seqKey": "X-Request-Seq"
         }
       },
-      "sniffing": null
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
     }
   ],
   "outbounds": [

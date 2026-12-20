@@ -424,6 +424,10 @@ function issue_certificate() (
         report_issue_error "$(t ".${CUR_FILE}.issue.fail_backup_nginx" | sed "s|\${nginx_conf}|${nginx_conf}|")"
         return 1
     }
+    local ipv6_listen=''
+    if [[ -f /proc/net/if_inet6 ]]; then
+        ipv6_listen=$'\n        listen       [::]:80;'
+    fi
     if ! cat >"${nginx_conf_temp}" <<EOF
 user                 root;
 pid                  /run/nginx.pid;
@@ -437,7 +441,7 @@ http {
     sendfile        on;
     keepalive_timeout  65;
     server {
-        listen       80;
+        listen       80;${ipv6_listen}
         location ^~ /.well-known/acme-challenge/ {
             root ${ACME_WEBROOT_PATH};
         }
