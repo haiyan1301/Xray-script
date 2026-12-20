@@ -1034,10 +1034,35 @@ function validate_warp_listeners() {
     fi
 }
 
-# Reject a candidate port that collides with another enabled Xray listener.
+function protocol_uses_tcp() {
+    local tag="${1:-}"
+    local transports=''
+    if [[ "${tag,,}" == 'cdn' ]]; then
+        [[ "$(get_cdn_backend)" == 'xray' ]]
+        return $?
+    fi
+    transports="$(protocol_firewall_transports "${tag}")"
+    grep -Fxq 'tcp' <<<"${transports}"
+}
+
+# Reject a candidate port that collides with another enabled Xray listener on
+# an overlapping transport (LAN and Reverse listen on TCP; UDP-only protocols
+# such as mKCP and HY2 may safely share a port number with them).
 function validate_feature_port_conflict() {
-    local port="$1" role="${2:-xray}"
+    local port="$1" role="${2:-xray}" tag="${3:-}"
     [[ -n "${port}" ]] || return 0
+
+    local needs_tcp=1
+    if [[ "${role}" == 'xray' ]]; then
+        [[ -n "${tag}" ]] || tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+        if [[ -n "${tag}" && "${tag,,}" != 'multi' ]] && ! protocol_uses_tcp "${tag}"; then
+            needs_tcp=0
+        fi
+    fi
+
+    # Both LAN (raw/VLESS) and Reverse (tunnel) are TCP-only listeners.
+    [[ "${needs_tcp}" -eq 1 ]] || return 0
+
     local conflict=''
     if [[ "${role}" != 'lan' ]] &&
         jq -e --argjson port "${port}" '(.xray.lan.enabled // 0) == 1 and ((.xray.lan.port // 0) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
@@ -1045,13 +1070,29 @@ function validate_feature_port_conflict() {
     elif [[ "${role}" != 'reverse' ]] &&
         jq -e --argjson port "${port}" '(.xray.reverse // 0) == 1 and ((.xray.reversePort // 8443) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
         conflict='Reverse'
-    elif [[ "${role}" == 'reverse' ]] &&
-        jq -e --argjson port "${port}" '
-            ((.xray.port // 0) | tonumber?) == $port or
-            any(.xray.nodes[]?; ((.port // 0) | tonumber?) == $port)
-        ' <<<"${SCRIPT_CONFIG}" >/dev/null; then
-        conflict='Xray'
+    elif [[ "${role}" == 'reverse' ]]; then
+        local active_tag active_port node_tag
+        active_tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
+        if [[ "${active_tag,,}" == 'multi' ]]; then
+            while IFS= read -r node_tag; do
+                [[ -n "${node_tag}" ]] || continue
+                if protocol_uses_tcp "${node_tag}"; then
+                    conflict='Xray'
+                    break
+                fi
+            done < <(jq -r --argjson port "${port}" '.xray.nodes[]? | select(((.port // 0) | tonumber?) == $port) | .tag // empty' <<<"${SCRIPT_CONFIG}")
+        elif [[ -n "${active_tag}" ]] && protocol_uses_nginx "${active_tag}" "$(get_cdn_backend)"; then
+            if [[ "${port}" == '443' || "${port}" == '80' ]]; then
+                conflict='Nginx'
+            fi
+        elif [[ -n "${active_tag}" ]] && protocol_uses_tcp "${active_tag}"; then
+            active_port="$(jq -r 'if ((.xray.tag // "") | ascii_downcase) == "cdn" then 443 else ((.xray.port // 0) | tonumber? // 0) end' <<<"${SCRIPT_CONFIG}")" || return 1
+            if [[ "${active_port}" == "${port}" ]]; then
+                conflict='Xray'
+            fi
+        fi
     fi
+
     if [[ -n "${conflict}" ]]; then
         log_error "$(t ".${CUR_FILE}.port.conflict" | sed -e "s/{port}/${port}/g" -e "s/{feature}/${conflict}/g")" >&2
         return 1
@@ -1062,7 +1103,7 @@ function field_hook_port() {
     exec_check '--port' "${FIELD_VALUE}" || return 1
     [[ -n "${FIELD_VALUE}" ]] && FIELD_VALUE="$((10#${FIELD_VALUE}))"
     validate_warp_port_choice "${FIELD_VALUE}" "${CONFIG_DATA[tag]:-}" || return 1
-    validate_feature_port_conflict "${FIELD_VALUE}" xray
+    validate_feature_port_conflict "${FIELD_VALUE}" xray "${CONFIG_DATA[tag]:-}"
 }
 
 function field_hook_reverse_port() {
@@ -1292,7 +1333,7 @@ function generate_unique_multi_port() {
 
     while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}" ||
         ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null ||
-        ! validate_feature_port_conflict "${port}" xray 2>/dev/null; do
+        ! validate_feature_port_conflict "${port}" xray "${config_tag}" 2>/dev/null; do
         attempts=$((attempts + 1))
         if ((attempts >= 128)); then
             log_error 'Unable to generate an unused Xray port.' >&2
@@ -5049,7 +5090,7 @@ function handler_change_xray_port() {
     *)
         # 输入为空，则使用默认端口
         XRAY_PORT="${CONFIG_DATA['port']:-${XRAY_PORT}}"
-        validate_feature_port_conflict "${XRAY_PORT}" xray || return 1
+        validate_feature_port_conflict "${XRAY_PORT}" xray "${CONFIG_TAG}" || return 1
         ;;
     esac
 
