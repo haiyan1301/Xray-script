@@ -6,6 +6,34 @@ XRAY_DIR="${XRAY_DIR_OVERRIDE:-/usr/local/share/xray}"
 
 GEOIP_URL="${GEOIP_URL_OVERRIDE:-https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geoip.dat}"
 GEOSITE_URL="${GEOSITE_URL_OVERRIDE:-https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geosite.dat}"
+GEOIP_SHA256_URL="${GEOIP_SHA256_URL_OVERRIDE:-}"
+GEOSITE_SHA256_URL="${GEOSITE_SHA256_URL_OVERRIDE:-}"
+if [[ -z "${GEOIP_SHA256_URL}" && -z "${GEOIP_URL_OVERRIDE:-}" ]]; then
+    GEOIP_SHA256_URL="${GEOIP_URL}.sha256sum"
+fi
+if [[ -z "${GEOSITE_SHA256_URL}" && -z "${GEOSITE_URL_OVERRIDE:-}" ]]; then
+    GEOSITE_SHA256_URL="${GEOSITE_URL}.sha256sum"
+fi
+
+function verify_geodata_sha256() {
+    local data_file="$1"
+    local sha_url="$2"
+    local sha_file="${data_file}.sha256sum"
+    local expected_sha='' actual_sha=''
+
+    [[ -n "${sha_url}" ]] || return 0
+    curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 -o "${sha_file}" "${sha_url}"
+    expected_sha="$(awk 'NF {print $1; exit}' "${sha_file}")"
+    if [[ ! "${expected_sha}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        printf 'Invalid GeoData SHA-256 checksum format from %s\n' "${sha_url}" >&2
+        return 1
+    fi
+    actual_sha="$(sha256sum "${data_file}" | awk '{print $1}')"
+    if [[ "${actual_sha,,}" != "${expected_sha,,}" ]]; then
+        printf 'GeoData SHA-256 mismatch for %s\n' "$(basename -- "${data_file}")" >&2
+        return 1
+    fi
+}
 
 mkdir -p -- "${XRAY_DIR}"
 command -v flock >/dev/null 2>&1 || { echo "flock is required for GeoData updates." >&2; exit 1; }
@@ -65,6 +93,10 @@ trap 'exit 143' TERM
 curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o "${temp_dir}/geoip.dat.new" "${GEOIP_URL}"
 curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o "${temp_dir}/geosite.dat.new" "${GEOSITE_URL}"
 [[ -s "${temp_dir}/geoip.dat.new" && -s "${temp_dir}/geosite.dat.new" ]]
+verify_geodata_sha256 "${temp_dir}/geoip.dat.new" "${GEOIP_SHA256_URL}"
+verify_geodata_sha256 "${temp_dir}/geosite.dat.new" "${GEOSITE_SHA256_URL}"
+# 显式赋予 0644，避免 root 的严格 umask (如 077) 导致非 root 的 xray 服务无法读取数据文件。
+chmod 0644 -- "${temp_dir}/geoip.dat.new" "${temp_dir}/geosite.dat.new"
 
 if [[ -f "${XRAY_DIR}/geoip.dat" ]]; then
     cp -p -- "${XRAY_DIR}/geoip.dat" "${temp_dir}/geoip.dat.old"
@@ -81,5 +113,6 @@ mv -f -- "${temp_dir}/geoip.dat.new" "${XRAY_DIR}/geoip.dat"
 mv -f -- "${temp_dir}/geosite.dat.new" "${XRAY_DIR}/geosite.dat"
 if [[ "${xray_was_active}" -eq 1 ]]; then
     systemctl restart xray
+    systemctl -q is-active xray
 fi
 commit_complete=1

@@ -405,7 +405,7 @@ function read_protocol_crontab() {
 
     CRONTAB_READ_STATE='error'
     error_file="$(mktemp "${target}.error.XXXXXX")" || return 1
-    if crontab -l >"${target}" 2>"${error_file}"; then
+    if LC_ALL=C crontab -l >"${target}" 2>"${error_file}"; then
         CRONTAB_READ_STATE='present'
         rm -f -- "${error_file}"
         return 0
@@ -678,11 +678,19 @@ function install_protocol() (
 
     config_tag="$(protocol_template_tag "$1")" || return 1
     command -v flock >/dev/null 2>&1 || return 1
-    exec {install_lock_fd}>"${SCRIPT_CONFIG_PATH}.lock" || return 1
+    local previous_umask lock_open_status=0
+    previous_umask="$(umask)"
+    umask 077
+    exec {install_lock_fd}>"${SCRIPT_CONFIG_PATH}.operation.lock" || lock_open_status=$?
+    umask "${previous_umask}"
+    [[ "${lock_open_status}" -eq 0 ]] || return 1
     if ! flock -n "${install_lock_fd}"; then
+        exec {install_lock_fd}>&-
         log_warn "$(t '.main.install_busy')" >&2
         return 1
     fi
+    # 供本事务拉起的子 handler.sh 复用已持有的操作锁，同时阻塞其它并发操作进程。
+    export _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="${install_lock_fd}"
 
     # 版本切换先独立提交，再以新内核状态建立协议事务快照。
     if [[ -n "${xray_version}" ]] &&
@@ -806,6 +814,9 @@ function install_protocol() (
     new_cdn_down="$(jq -r '.nginx.cdnDown // ""' "${SCRIPT_CONFIG_PATH}")"
     if [[ -n "${old_cdn_down}" && "${old_cdn_down}" != "${new_cdn_down}" ]] &&
         ! exec_handler '--cleanup-cdn-down' "${old_cdn_down}"; then
+        log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+    fi
+    if ! exec_handler '--cleanup-stale-firewall'; then
         log_warn "$(t '.main.post_install_cleanup_fail')" >&2
     fi
     if ! cleanup_nginx_artifact_journal "${nginx_artifact_journal}"; then

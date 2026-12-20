@@ -83,7 +83,7 @@ function firewall_rule_json() {
 # =============================================================================
 function firewall_detect_backend() {
     if command -v ufw &>/dev/null; then
-        if grep -Eiq '^Status:[[:space:]]+active([[:space:]]|$)' <<<"$(ufw status 2>/dev/null || true)"; then
+        if grep -Eiq '^Status:[[:space:]]+active([[:space:]]|$)' <<<"$(LC_ALL=C ufw status 2>/dev/null || true)"; then
             printf 'ufw\n'
             return 0
         fi
@@ -91,7 +91,7 @@ function firewall_detect_backend() {
         return 0
     fi
     if command -v firewall-cmd &>/dev/null; then
-        if [[ "$(firewall-cmd --state 2>/dev/null || true)" == 'running' ]]; then
+        if [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null || true)" == 'running' ]]; then
             printf 'firewalld\n'
             return 0
         fi
@@ -238,12 +238,12 @@ function firewall_rule_exists() {
     case "${backend}" in
     ufw)
         command -v ufw &>/dev/null || return 2
-        status="$(ufw show added 2>/dev/null)" || return 2
+        status="$(LC_ALL=C ufw show added 2>/dev/null)" || return 2
         grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)" <<<"${status}"
         ;;
     firewalld)
         command -v firewall-cmd &>/dev/null || return 2
-        [[ "$(firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 2
+        [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 2
         if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
             return 0
         else
@@ -293,14 +293,14 @@ function firewall_rule_remove_fields() {
     case "${backend}" in
     ufw)
         command -v ufw &>/dev/null || return 1
-        status="$(ufw show added 2>/dev/null)" || return 1
+        status="$(LC_ALL=C ufw show added 2>/dev/null)" || return 1
         if grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)" <<<"${status}"; then
             ufw delete allow "${port}"/"${protocol}" >/dev/null 2>&1
         fi
         ;;
     firewalld)
         command -v firewall-cmd &>/dev/null || return 1
-        [[ "$(firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
+        [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
         if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
             firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 &&
                 firewall-cmd --reload >/dev/null 2>&1
@@ -359,13 +359,13 @@ function firewall_rule_restore() {
     case "${_FW_BACKEND}" in
     ufw)
         command -v ufw &>/dev/null || return 1
-        status="$(ufw show added 2>/dev/null)" || return 1
+        status="$(LC_ALL=C ufw show added 2>/dev/null)" || return 1
         grep -Eq "^ufw allow ${_FW_PORT}/${_FW_PROTOCOL}([[:space:]]|$)" <<<"${status}" ||
             ufw allow "${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1
         ;;
     firewalld)
         command -v firewall-cmd &>/dev/null || return 1
-        [[ "$(firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
+        [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
         if ! firewall-cmd --permanent --query-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1; then
             firewall-cmd --permanent --add-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1 &&
                 firewall-cmd --reload >/dev/null 2>&1
@@ -448,7 +448,7 @@ function firewall_owned_open() {
 
     log_config "$(t '.firewall.open') ${feature} ${port}/${protocol}" >&2
     if command -v ufw &>/dev/null; then
-        ufw_status="$(ufw status 2>/dev/null || true)"
+        ufw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
         if grep -Eiq '^Status:[[:space:]]+active([[:space:]]|$)' <<<"${ufw_status}"; then
             if grep -Eq "^${port}/${protocol}[[:space:]]+ALLOW([[:space:]]|$)" <<<"${ufw_status}"; then
                 # 规则先于本脚本存在：不记入账本，卸载时也不会删除它。
@@ -465,7 +465,7 @@ function firewall_owned_open() {
             return 0
         fi
     elif command -v firewall-cmd &>/dev/null; then
-        firewalld_status="$(firewall-cmd --state 2>/dev/null || true)"
+        firewalld_status="$(LC_ALL=C firewall-cmd --state 2>/dev/null || true)"
         [[ "${firewalld_status,,}" == 'running' ]] || {
             log_warn "$(t '.firewall.inactive')" >&2
             return 0

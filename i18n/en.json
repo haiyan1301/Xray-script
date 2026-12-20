@@ -245,7 +245,8 @@
       "active_fail": "The Xray service did not become active"
     },
     "port": {
-      "fixed": "This mode uses a fixed entry point or per-node ports and cannot be changed here"
+      "fixed": "This mode uses a fixed entry point or per-node ports and cannot be changed here",
+      "conflict": "Port {port} conflicts with the enabled {feature} service. Choose another port."
     },
     "xdns": {
       "prompt": "mKCP requires VLESS Encryption. Enable XDNS on UDP 53? [y/N] ",
@@ -595,7 +596,8 @@
       "string": "Input is a plain string, will be mapped to UUID by Xray",
       "empty": "Input is empty, will auto-generate a UUID",
       "valid": "UUID is valid: ",
-      "unsafe": "Input contains whitespace or control characters and cannot be stored safely; enter a new value: "
+      "unsafe": "Input contains whitespace or control characters and cannot be stored safely; enter a new value: ",
+      "too_long": "Custom string must not exceed 30 UTF-8 bytes: "
     },
     "password": {
       "check": "Checking password validity: ",

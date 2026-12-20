@@ -34,8 +34,11 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin:/snap/bin
 export PATH
 
-# 注册一个退出时执行的清理函数 egress
+# 注册退出与终止信号清理，避免 Ctrl-C / 断线导致临时 swap 与构建目录泄漏
 trap egress EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 定义颜色代码，用于在终端输出带颜色的信息
 readonly RED='\033[31m'    # 红色
@@ -95,10 +98,12 @@ declare NGINX_SOURCE_VERSION='' NGINX_BORINGSSL_REV='' NGINX_BROTLI_REV='' NGINX
 # 返回值: 无 (直接执行清理命令)
 # =============================================================================
 function egress() {
+    trap - EXIT HUP INT TERM
+    [[ -n "${TMPFILE_DIR:-}" ]] || return 0
     # 如果 swap 文件存在，则关闭 swap
-    [[ -e "${TMPFILE_DIR}/swap" ]] && swapoff "${TMPFILE_DIR}/swap"
+    [[ -e "${TMPFILE_DIR}/swap" ]] && swapoff "${TMPFILE_DIR}/swap" 2>/dev/null || true
     # 删除临时工作目录
-    rm -rf "${TMPFILE_DIR}"
+    rm -rf -- "${TMPFILE_DIR}"
 }
 
 
@@ -178,17 +183,16 @@ function _install() {
             if [[ -n "$(_os_ver)" && "$(_os_ver)" -eq 9 ]]; then
                 # 启用 EPEL 和 Remi 仓库
                 if [[ "${packages_name[*],,}" == *geoip-devel* ]] && ! rpm_package_installed GeoIP-devel; then
-                    dnf update -y
+                    dnf makecache
                     # 安装 EPEL 和 EPEL-Next 源
                     _error_detect dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
                     _error_detect dnf install -y https://dl.fedoraproject.org/pub/epel/epel-next-release-latest-9.noarch.rpm
                     _error_detect dnf install -y https://rpms.remirepo.net/enterprise/remi-release-9.rpm
                     # 启用 Remi 模块化仓库
                     _error_detect dnf config-manager --set-enabled remi-modular
-                    # 刷新包信息
-                    _error_detect dnf update --refresh
+                    # 刷新包信息（避免 dnf update 触发全系统升级）
+                    _error_detect dnf makecache --refresh
                     # 安装 GeoIP-devel，指定使用 Remi 仓库
-                    dnf update -y
                     _error_detect dnf --enablerepo=remi install -y GeoIP-devel
                 fi
             # 针对 CentOS 8 的特殊处理
@@ -198,7 +202,7 @@ function _install() {
                     _error_detect dnf module disable -y container-tools
                 fi
             fi
-            dnf update -y # 更新包列表
+            dnf makecache # 刷新包缓存
             # 遍历并安装每个包（如果尚未安装）
             for package_name in "${packages_name[@]}"; do
                 if ! rpm_package_installed "${package_name}"; then
@@ -208,7 +212,7 @@ function _install() {
         else
             # 使用 yum 包管理器 (较旧版本 CentOS)
             packages_name=(epel-release yum-utils "${packages_name[@]}")
-            yum update -y
+            yum makecache
             for package_name in "${packages_name[@]}"; do
                 if ! rpm_package_installed "${package_name}"; then
                     _error_detect yum install -y "${package_name}"
@@ -221,7 +225,7 @@ function _install() {
         apt update -y                                            # 更新包列表
         for package_name in "${packages_name[@]}"; do
             if ! dpkg -s "${package_name}" >/dev/null 2>&1; then
-                _error_detect apt install -y "${package_name}"
+                _error_detect env DEBIAN_FRONTEND=noninteractive apt install -y "${package_name}"
             fi
         done
         ;;
@@ -879,7 +883,6 @@ function source_compile() {
     # NOTE: -lstdc++ must come AFTER libcrypto.a in the final link command.
     # --with-openssl causes Nginx to append .a paths AFTER --with-ld-opt flags,
     # so we patch objs/Makefile after configure instead of putting -lstdc++ here.
-    ld_opts="${ld_opts}"
     local configure_args=(
         --prefix="${NGINX_PATH}"
         --user=nginx

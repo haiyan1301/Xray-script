@@ -315,7 +315,13 @@ function relay_saved_outbound() {
 # The compatibility flag is for reconstructing a pre-fix baseline only; a new
 # candidate must always run this normalization.
 function relay_preserve_sniffed_targets() {
-    [[ "${_XRAY_LEGACY_SNIFFING:-0}" != 1 ]] || return 0
+    if [[ "${_XRAY_LEGACY_SNIFFING:-0}" == 1 ]]; then
+        # Legacy CDN template had sniffing: null before domain sniffing was enabled.
+        XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" | jq '
+            .inbounds |= map(if .tag == "VLESS-XHTTP-CDN" then .sniffing = null else . end)
+        ')" || return 1
+        return 0
+    fi
     XRAY_CONFIG="$(printf '%s\n' "${XRAY_CONFIG}" | jq '
         .inbounds |= map(
             if (.protocol | IN("vless","vmess","trojan","shadowsocks","hysteria","hysteria2","socks","http")) and

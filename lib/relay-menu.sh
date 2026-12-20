@@ -228,7 +228,24 @@ function relay_test_node() (
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    port="$((20000 + RANDOM))"
+    if command -v python3 &>/dev/null; then
+        port="$(
+            python3 -c '
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+' 2>/dev/null
+        )" || true
+    fi
+    if [[ ! "${port}" =~ ^[0-9]+$ ]] || ((port < 1025 || port > 65535)); then
+        for ((attempt = 0; attempt < 20; attempt++)); do
+            port="$((20000 + RANDOM))"
+            if ! ss -ltnH "sport = :${port}" 2>/dev/null | grep -q .; then
+                break
+            fi
+        done
+    fi
     jq -n --argjson port "${port}" --argjson outbound "${outbound}" '{
         log:{loglevel:"none"},
         inbounds:[{tag:"relay-test",listen:"127.0.0.1",port:$port,
@@ -240,6 +257,9 @@ function relay_test_node() (
         # process is forcibly terminated before its cleanup trap can run.
         if [[ -n "${_XRAY_RUNTIME_GUARD_LOCK_FD:-}" ]]; then
             exec {_XRAY_RUNTIME_GUARD_LOCK_FD}>&-
+        fi
+        if [[ "${_XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
+            exec {_XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD}>&-
         fi
         exec "${XRAY_BIN_PATH}" run -c "${work_dir}/config.json"
     ) >"${work_dir}/xray.log" 2>&1 &

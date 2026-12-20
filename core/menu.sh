@@ -528,7 +528,7 @@ function get_choose() {
             printf "请选择你的语言(默认: 中文): " >&2
         else
             # 从 i18n 数据中读取通用提示信息
-            printf "${YELLOW}[$(t '.title.tip')] ${NC} $(t ".${CUR_FILE}.choose"): " >&2
+            printf '%b[%s] %b %s: ' "${YELLOW}" "$(t '.title.tip')" "${NC}" "$(t ".${CUR_FILE}.choose")" >&2
         fi
 
         # 从标准输入读取用户输入。EOF 或超时都不得当作「用户选择了默认项」，

@@ -108,14 +108,29 @@ function generate_uuid() {
             uuid=$(xray uuid -i "${input}") || return 1
         fi
     else
-        # 没有 xray 就无法把自定义输入派生为 UUID。静默返回随机 UUID 会让用户
-        # 以为输入已生效，因此必须失败并让调用方感知。
+        # 尚未安装 xray（如首次安装流程先写脚本配置再安装 Xray）时，
+        # 按 Xray-core 规范（UUIDv5 + nil 命名空间，UTF-8 不超过 30 字节）派生，
+        # 避免静默回退到随机 UUID 或阻断首次安装。
         if [[ -n "${input}" ]]; then
-            echo "xray command is required to derive a UUID from the given input" >&2
-            return 1
+            if command -v python3 &>/dev/null; then
+                uuid="$(
+                    python3 -c '
+import sys, uuid
+text = sys.argv[1]
+if len(text.encode("utf-8")) > 30:
+    sys.stderr.write("UUID input string exceeds 30 UTF-8 bytes\n")
+    sys.exit(1)
+print(uuid.uuid5(uuid.UUID(int=0), text))
+' "${input}"
+                )" || return 1
+            else
+                echo "xray or python3 command is required to derive a UUID from the given input" >&2
+                return 1
+            fi
+        else
+            # 如果没有安装 xray，则使用系统方法生成 UUID
+            uuid=$(cat /proc/sys/kernel/random/uuid) || return 1
         fi
-        # 如果没有安装 xray，则使用系统方法生成 UUID
-        uuid=$(cat /proc/sys/kernel/random/uuid) || return 1
     fi
     # 生成失败时输出空串会写出非法配置，因此一并拦截
     if [[ ! "${uuid}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
@@ -392,7 +407,7 @@ function main() {
 
     # 使用 case 语句根据选项调用对应的函数
     case "${option}" in
-    --random) generate_random ;;                  # 生成随机数
+    --random) generate_random "$@" ;;             # 生成随机数
     --port) generate_port ;;                      # 生成端口
     --uuid) generate_uuid "$@" ;;                 # 生成 UUID
     --password) generate_password ;;              # 生成密码

@@ -156,7 +156,8 @@ function lan_port_is_available() {
     if echo "${SCRIPT_CONFIG}" | jq -e --argjson port "${port}" '
         (.xray.port == $port) or
         any(.xray.nodes[]?; (.port | tonumber) == $port) or
-        ((.xray.reverse // 0) == 1 and (.xray.reversePort // 8443) == $port)
+        ((.xray.reverse // 0) == 1 and (.xray.reversePort // 8443) == $port) or
+        (((.xray.warp // 0) | tonumber?) == 1 and $port == 40001)
     ' >/dev/null; then
         return 1
     fi
