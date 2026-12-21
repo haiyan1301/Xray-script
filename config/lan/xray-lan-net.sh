@@ -13,9 +13,14 @@ readonly NFT_STATE_FILE="${XRAY_LAN_NFT_STATE_FILE:-/run/xray-lan-nft.state}"
 
 [[ -r "${META_FILE}" ]] || { echo "Missing ${META_FILE}" >&2; exit 1; }
 
-TUN_NAME="$(jq -r '.tunName' "${META_FILE}")"
-MODE="$(jq -r '.mode' "${META_FILE}")"
+TUN_NAME="$(jq -r '.tunName // ""' "${META_FILE}")"
+MODE="$(jq -r '.mode // "host"' "${META_FILE}")"
 LAN_INTERFACE="$(jq -r '.lanInterface // ""' "${META_FILE}")"
+[[ "${TUN_NAME}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]] || { echo "Invalid tunName: ${TUN_NAME}" >&2; exit 1; }
+if [[ -n "${LAN_INTERFACE}" && ! "${LAN_INTERFACE}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$ ]]; then
+    echo "Invalid lanInterface: ${LAN_INTERFACE}" >&2
+    exit 1
+fi
 mapfile -t REMOTE_CIDRS < <(jq -r '.remoteCidrs[]?' "${META_FILE}")
 FORWARD_SPEC_LAN_TO_TUN=()
 FORWARD_SPEC_TUN_TO_LAN=()
@@ -85,8 +90,8 @@ function nft_state_drop() {
     fi
 }
 
-# 枚举具有 policy drop 的 forward 基链（输出: family table chain）。
-# 若 iptables 已处理 ip/filter，或 firewalld 正在运行，则跳过各自管理的表避免重复。
+# 枚举具有 policy drop 的 IPv4/双栈 forward 基链（输出: family table chain）。
+# 若 iptables 已处理 ip/filter/FORWARD，或 firewalld 正在运行，则跳过各自管理的链避免重复。
 function nft_list_drop_forward_chains() {
     local skip_ip_filter="${1:-0}" skip_firewalld="${2:-0}"
     nft list ruleset 2>/dev/null | awk -v skip_ip="${skip_ip_filter}" -v skip_fw="${skip_firewalld}" '
@@ -103,8 +108,9 @@ function nft_list_drop_forward_chains() {
             next
         }
         /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+forward/ && /policy[[:space:]]+drop/ {
-            if (family == "" || table == "" || chain == "") next
-            if (skip_ip == "1" && family == "ip" && table == "filter") next
+            if (family != "ip" && family != "inet") next
+            if (table == "" || chain == "") next
+            if (skip_ip == "1" && family == "ip" && table == "filter" && chain == "FORWARD") next
             if (skip_fw == "1" && family == "inet" && table == "firewalld") next
             print family, table, chain
         }
@@ -112,7 +118,9 @@ function nft_list_drop_forward_chains() {
 }
 
 function add_firewalld_forward_rules() {
-    local lan_zone='' query_status=0
+    local lan_zone='' old_tun_zone='' query_status=0
+    local key value prev_zone='' prev_tun='' prev_old_zone='' prev_tun_added='0' prev_forward_added='0'
+    local write_tun_added='0' write_forward_added='0' write_prev_zone=''
 
     firewalld_is_running || return 0
     lan_zone="$(LC_ALL=C firewall-cmd --get-zone-of-interface="${LAN_INTERFACE}" 2>/dev/null || true)"
@@ -121,10 +129,17 @@ function add_firewalld_forward_rules() {
     fi
     [[ -n "${lan_zone}" ]] || return 0
 
-    if ! firewall-cmd --zone="${lan_zone}" --query-interface="${TUN_NAME}" >/dev/null 2>&1; then
-        firewall-cmd --zone="${lan_zone}" --add-interface="${TUN_NAME}" >/dev/null
-        firewalld_zone="${lan_zone}"
-        firewalld_tun_added=1
+    old_tun_zone="$(LC_ALL=C firewall-cmd --get-zone-of-interface="${TUN_NAME}" 2>/dev/null || true)"
+    if [[ "${old_tun_zone}" != "${lan_zone}" ]]; then
+        if [[ -n "${old_tun_zone}" && "${old_tun_zone}" != "no zone" ]]; then
+            firewall-cmd --zone="${lan_zone}" --change-interface="${TUN_NAME}" >/dev/null
+            firewalld_zone="${lan_zone}"
+            firewalld_prev_tun_zone="${old_tun_zone}"
+        else
+            firewall-cmd --zone="${lan_zone}" --add-interface="${TUN_NAME}" >/dev/null
+            firewalld_zone="${lan_zone}"
+            firewalld_tun_added=1
+        fi
     fi
     if firewall-cmd --zone="${lan_zone}" --query-forward >/dev/null 2>&1; then
         :
@@ -138,31 +153,54 @@ function add_firewalld_forward_rules() {
         fi
     fi
 
-    if [[ "${firewalld_tun_added}" -eq 1 || "${firewalld_forward_added}" -eq 1 ]]; then
+    if [[ "${firewalld_tun_added}" -eq 1 || "${firewalld_forward_added}" -eq 1 || -n "${firewalld_prev_tun_zone}" ]]; then
+        if [[ -r "${FIREWALLD_STATE_FILE}" ]]; then
+            while IFS='=' read -r key value; do
+                case "${key}" in
+                zone) prev_zone="${value}" ;;
+                tun) prev_tun="${value}" ;;
+                prev_tun_zone) prev_old_zone="${value}" ;;
+                tun_added) prev_tun_added="${value}" ;;
+                forward_added) prev_forward_added="${value}" ;;
+                esac
+            done <"${FIREWALLD_STATE_FILE}"
+        fi
+        write_tun_added="${firewalld_tun_added}"
+        write_forward_added="${firewalld_forward_added}"
+        write_prev_zone="${firewalld_prev_tun_zone}"
+        if [[ "${prev_zone}" == "${firewalld_zone}" && "${prev_tun}" == "${TUN_NAME}" ]]; then
+            [[ "${prev_tun_added}" == '1' ]] && write_tun_added='1'
+            [[ "${prev_forward_added}" == '1' ]] && write_forward_added='1'
+            [[ -n "${prev_old_zone}" && -z "${write_prev_zone}" ]] && write_prev_zone="${prev_old_zone}"
+        fi
         {
             printf 'zone=%s\n' "${firewalld_zone}"
             printf 'tun=%s\n' "${TUN_NAME}"
-            printf 'tun_added=%s\n' "${firewalld_tun_added}"
-            printf 'forward_added=%s\n' "${firewalld_forward_added}"
+            printf 'prev_tun_zone=%s\n' "${write_prev_zone}"
+            printf 'tun_added=%s\n' "${write_tun_added}"
+            printf 'forward_added=%s\n' "${write_forward_added}"
         } >"${FIREWALLD_STATE_FILE}" 2>/dev/null || true
     fi
 }
 
 function remove_firewalld_forward_rules() {
-    local key value zone='' tun='' tun_added='0' forward_added='0'
+    local key value zone='' tun='' prev_tun_zone='' tun_added='0' forward_added='0'
 
     [[ -r "${FIREWALLD_STATE_FILE}" ]] || return 0
     while IFS='=' read -r key value; do
         case "${key}" in
         zone) zone="${value}" ;;
         tun) tun="${value}" ;;
+        prev_tun_zone) prev_tun_zone="${value}" ;;
         tun_added) tun_added="${value}" ;;
         forward_added) forward_added="${value}" ;;
         esac
     done <"${FIREWALLD_STATE_FILE}"
 
     if firewalld_is_running && [[ -n "${zone}" ]]; then
-        if [[ "${tun_added}" == '1' && -n "${tun}" ]]; then
+        if [[ -n "${prev_tun_zone}" && -n "${tun}" ]]; then
+            firewall-cmd --zone="${prev_tun_zone}" --change-interface="${tun}" >/dev/null 2>&1 || true
+        elif [[ "${tun_added}" == '1' && -n "${tun}" ]]; then
             firewall-cmd --zone="${zone}" --remove-interface="${tun}" >/dev/null 2>&1 || true
         fi
         if [[ "${forward_added}" == '1' ]]; then
@@ -381,6 +419,7 @@ function find_conflicting_routes() {
             return 0
         fi
     done <<<"${routes}"
+    return 0
 }
 
 function start_network() (
@@ -392,6 +431,7 @@ function start_network() (
     local forward_lan_to_tun_added=0
     local forward_tun_to_lan_added=0
     local firewalld_zone=''
+    local firewalld_prev_tun_zone=''
     local firewalld_tun_added=0
     local firewalld_forward_added=0
     local old_ip_forward='' old_rp_filter='' old_tun_rp_filter='' old_lan_rp_filter=''
@@ -432,9 +472,11 @@ function start_network() (
                 forward_state_drop "${FORWARD_SPEC_TUN_TO_LAN[*]}"
             fi
         fi
-        if [[ "${firewalld_tun_added}" -eq 1 || "${firewalld_forward_added}" -eq 1 ]]; then
+        if [[ "${firewalld_tun_added}" -eq 1 || "${firewalld_forward_added}" -eq 1 || -n "${firewalld_prev_tun_zone}" ]]; then
             if firewalld_is_running && [[ -n "${firewalld_zone}" ]]; then
-                if [[ "${firewalld_tun_added}" -eq 1 ]]; then
+                if [[ -n "${firewalld_prev_tun_zone}" ]]; then
+                    firewall-cmd --zone="${firewalld_prev_tun_zone}" --change-interface="${TUN_NAME}" >/dev/null 2>&1 || status=1
+                elif [[ "${firewalld_tun_added}" -eq 1 ]]; then
                     firewall-cmd --zone="${firewalld_zone}" --remove-interface="${TUN_NAME}" >/dev/null 2>&1 || status=1
                 fi
                 if [[ "${firewalld_forward_added}" -eq 1 ]]; then
@@ -544,6 +586,10 @@ function start_network() (
             {
                 echo "ip_forward=${old_ip_forward}"
                 echo "rp_filter=${old_rp_filter}"
+                echo "tun_name=${TUN_NAME}"
+                if [[ -n "${LAN_INTERFACE}" ]]; then
+                    echo "lan_interface=${LAN_INTERFACE}"
+                fi
                 if [[ "${old_tun_rp_filter}" == '1' ]]; then
                     echo "tun_rp_filter=${old_tun_rp_filter}"
                 fi
@@ -573,7 +619,8 @@ function start_network() (
 function stop_network() {
     local cidr existing route_state_temp key value
     local ip_forward='' rp_filter='' tun_rp_filter='' lan_rp_filter=''
-    local tun_sysctl="${TUN_NAME//./\/}" lan_sysctl="${LAN_INTERFACE//./\/}"
+    local saved_tun_name="${TUN_NAME}" saved_lan_interface="${LAN_INTERFACE}"
+    local tun_sysctl='' lan_sysctl=''
     local cleanup_status=0
     local -a remaining_routes=()
     local -a routes_to_remove=()
@@ -614,10 +661,14 @@ function stop_network() {
             case "${key}" in
             ip_forward) ip_forward="${value}" ;;
             rp_filter) rp_filter="${value}" ;;
+            tun_name) [[ "${value}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]] && saved_tun_name="${value}" ;;
+            lan_interface) [[ "${value}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$ ]] && saved_lan_interface="${value}" ;;
             tun_rp_filter) tun_rp_filter="${value}" ;;
             lan_rp_filter) lan_rp_filter="${value}" ;;
             esac
         done <"${STATE_FILE}"
+        tun_sysctl="${saved_tun_name//./\/}"
+        lan_sysctl="${saved_lan_interface//./\/}"
         if [[ "${ip_forward}" == 0 || "${ip_forward}" == 1 ]]; then
             sysctl -q -w "net.ipv4.ip_forward=${ip_forward}" || restore_status=1
         fi
@@ -625,10 +676,10 @@ function stop_network() {
         if [[ "${rp_filter}" =~ ^[0-2]$ ]]; then
             sysctl -q -w "net.ipv4.conf.all.rp_filter=${rp_filter}" || restore_status=1
         fi
-        if [[ "${tun_rp_filter}" =~ ^[0-2]$ && -e "/proc/sys/net/ipv4/conf/${TUN_NAME}/rp_filter" ]]; then
+        if [[ "${tun_rp_filter}" =~ ^[0-2]$ && -n "${saved_tun_name}" && -e "/proc/sys/net/ipv4/conf/${saved_tun_name}/rp_filter" ]]; then
             sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=${tun_rp_filter}" || restore_status=1
         fi
-        if [[ "${lan_rp_filter}" =~ ^[0-2]$ && -n "${lan_sysctl}" && -e "/proc/sys/net/ipv4/conf/${LAN_INTERFACE}/rp_filter" ]]; then
+        if [[ "${lan_rp_filter}" =~ ^[0-2]$ && -n "${saved_lan_interface}" && -e "/proc/sys/net/ipv4/conf/${saved_lan_interface}/rp_filter" ]]; then
             sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=${lan_rp_filter}" || restore_status=1
         fi
         if [[ "${restore_status}" -eq 0 ]]; then

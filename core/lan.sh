@@ -160,11 +160,13 @@ function lan_check_xray_version() {
 
 function lan_listen_address() {
     local server_address="$1"
+    local proc_if_inet6="${LAN_PROC_IF_INET6:-/proc/net/if_inet6}"
     if valid_ipv6_literal "${server_address}"; then
         printf '%s' '::'
     elif valid_ipv4_literal "${server_address}"; then
         printf '%s' '0.0.0.0'
-    elif [[ -s /proc/net/if_inet6 ]]; then
+    elif [[ -r "${proc_if_inet6}" ]] && grep -q '[^[:space:]]' "${proc_if_inet6}" 2>/dev/null; then
+        # /proc/net/if_inet6 在 procfs 中 st_size 恒为 0，必须读取内容判断是否启用了 IPv6；
         # Go/Xray 在 Linux 上监听 "::" 时默认开启双栈（IPV6_V6ONLY=0），
         # 同时兼容 IPv4 与 IPv6 边缘节点。
         printf '%s' '::'
@@ -323,6 +325,7 @@ function handler_apply_lan_config() {
             select(($otherUsers | length) > 0) |
             {
                 ruleTag: ("lan-route-" + $site.id),
+                inboundTag: ["lan-hub-in"],
                 user: $otherUsers,
                 ip: $site.localCidrs,
                 outboundTag: $site.reverseTag
@@ -333,22 +336,21 @@ function handler_apply_lan_config() {
         [.[].id as $id | "lan-access-" + $id, "lan-reverse-" + $id] as $users |
         {
             ruleTag: "lan-deny-undeclared",
+            inboundTag: ["lan-hub-in"],
             user: $users,
             outboundTag: "block"
         }
     ')" || return 1
 
+    # 将 lan-* 规则固定在 api/reverse-/anti-steal- 等特殊规则之后、所有普通业务/用户/拦截规则之前，
+    # 即使 private-ip 规则被删除也不会退化到末尾被其它规则劫持或绕过默认拦截。
     XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq \
         --argjson inbound "${inbound}" \
         --argjson routeRules "${route_rules}" \
         --argjson blockRule "${block_rule}" '
         .inbounds += [$inbound] |
-        (.routing.rules | map(.ruleTag // "") | index("private-ip")) as $privateIndex |
-        if $privateIndex == null then
-            .routing.rules += ($routeRules + [$blockRule])
-        else
-            .routing.rules = (.routing.rules[:$privateIndex] + $routeRules + [$blockRule] + .routing.rules[$privateIndex:])
-        end
+        ((.routing.rules | map(((.ruleTag // "") | test("^(api$|reverse-|anti-steal-)")) | not) | index(true)) // (.routing.rules | length)) as $insertIndex |
+        .routing.rules = (.routing.rules[:$insertIndex] + $routeRules + [$blockRule] + .routing.rules[$insertIndex:])
     ')" || return 1
 }
 
@@ -430,7 +432,7 @@ function handler_lan_add_site() {
             lan_interface="$(read_line_or_abort)" || return 1
             lan_interface="${lan_interface#"${lan_interface%%[![:space:]]*}"}"
             lan_interface="${lan_interface%"${lan_interface##*[![:space:]]}"}"
-            if [[ -n "${lan_interface}" && "${lan_interface}" =~ ^[a-zA-Z0-9_.:-]+$ ]]; then
+            if [[ "${lan_interface}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$ ]]; then
                 break
             fi
             echo -e "${YELLOW}[LAN]${NC} $(lan_text interface_invalid)" >&2
