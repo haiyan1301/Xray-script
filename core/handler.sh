@@ -925,20 +925,31 @@ function prompt_cert_reuse() {
         ((idx++))
     done
 
-    local cert_choice
-    cert_choice="$(read_line_or_abort)" || return 1
-    cert_choice="${cert_choice:-1}"
+    echo -e "  ${RED}0)${NC} $(t '.menu.xray_version.option0')" >&2
 
-    if [[ "${cert_choice}" == "1" ]]; then
-        echo "new"
-    else
-        local selected_idx=$((cert_choice - 2))
-        if [[ ${selected_idx} -ge 0 && ${selected_idx} -lt ${#cert_list[@]} ]]; then
-            echo "${cert_list[${selected_idx}]}"
-        else
-            echo "new"
+    local cert_choice='' max_choice=$((1 + ${#cert_list[@]}))
+    while true; do
+        log_config_prompt "$(t '.menu.choose') [1]: "
+        cert_choice="$(read_line_or_abort)" || return 1
+        cert_choice="${cert_choice#"${cert_choice%%[![:space:]]*}"}"
+        cert_choice="${cert_choice%"${cert_choice##*[![:space:]]}"}"
+        cert_choice="${cert_choice:-1}"
+        if [[ "${cert_choice}" == '0' ]]; then
+            return 1
         fi
-    fi
+        if [[ "${cert_choice}" =~ ^[0-9]+$ ]]; then
+            cert_choice="${cert_choice#"${cert_choice%%[!0]*}"}"
+            cert_choice="${cert_choice:-0}"
+            if [[ "${cert_choice}" -eq 1 ]]; then
+                echo "new"
+                return 0
+            elif [[ "${cert_choice}" -ge 2 && "${cert_choice}" -le "${max_choice}" ]]; then
+                echo "${cert_list[$((cert_choice - 2))]}"
+                return 0
+            fi
+        fi
+        log_tip "$(t '.menu.invalid_choice')" >&2
+    done
 }
 
 # =============================================================================
@@ -1004,8 +1015,134 @@ function field_hook_target() { exec_check '--domain' "${FIELD_VALUE}"; }
 function field_hook_reverse_target() { exec_check '--reverse-target' "${FIELD_VALUE}"; }
 function field_hook_dns() { exec_check_dns "${FIELD_VALUE}"; }
 
-function field_hook_default_Y() { FIELD_VALUE="${FIELD_VALUE:-Y}"; }
-function field_hook_default_N() { FIELD_VALUE="${FIELD_VALUE:-N}"; }
+function field_hook_default_Y() {
+    local parsed=''
+    if ! parsed="$(parse_yes_no "${FIELD_VALUE}" y)"; then
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+        return 1
+    fi
+    FIELD_VALUE="${parsed^^}"
+}
+
+function field_hook_default_N() {
+    local parsed=''
+    if ! parsed="$(parse_yes_no "${FIELD_VALUE}" n)"; then
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+        return 1
+    fi
+    FIELD_VALUE="${parsed^^}"
+}
+
+function valid_xray_route_ip_token() {
+    local token="$1" addr='' prefix=''
+    [[ -n "${token}" && ! "${token}" =~ [[:space:][:cntrl:]] ]] || return 1
+    case "${token}" in
+    geoip:*)
+        [[ "${token}" =~ ^geoip:!?[A-Za-z0-9._-]+$ ]]
+        return $?
+        ;;
+    ext:*)
+        [[ "${token}" =~ ^ext:[A-Za-z0-9._/-]+:!?[A-Za-z0-9._-]+$ ]]
+        return $?
+        ;;
+    */*)
+        addr="${token%/*}"
+        prefix="${token#*/}"
+        [[ "${addr}" != */* && "${prefix}" =~ ^[0-9]{1,3}$ ]] || return 1
+        if valid_ipv4_literal "${addr}"; then
+            ((10#${prefix} >= 0 && 10#${prefix} <= 32))
+            return $?
+        elif valid_ipv6_literal "${addr}"; then
+            ((10#${prefix} >= 0 && 10#${prefix} <= 128))
+            return $?
+        fi
+        return 1
+        ;;
+    *)
+        valid_ip_literal "${token}"
+        return $?
+        ;;
+    esac
+}
+
+function valid_xray_route_domain_token() {
+    local token="$1" suffix=''
+    [[ -n "${token}" && ! "${token}" =~ [[:cntrl:]] ]] || return 1
+    case "${token}" in
+    geosite:*)
+        [[ "${token}" =~ ^geosite:[A-Za-z0-9._!@-]+$ ]]
+        return $?
+        ;;
+    ext:*)
+        [[ "${token}" =~ ^ext:[A-Za-z0-9._/-]+:[A-Za-z0-9._!@-]+$ ]]
+        return $?
+        ;;
+    domain:* | full:*)
+        suffix="${token#*:}"
+        [[ -n "${suffix}" && ! "${suffix}" =~ [[:space:]] && "${suffix}" =~ ^[A-Za-z0-9._-]+$ ]]
+        return $?
+        ;;
+    keyword:*)
+        suffix="${token#*:}"
+        [[ -n "${suffix}" && ! "${suffix}" =~ [[:space:]] ]]
+        return $?
+        ;;
+    regexp:*)
+        suffix="${token#*:}"
+        [[ -n "${suffix}" ]]
+        return $?
+        ;;
+    *://*)
+        return 1
+        ;;
+    *)
+        [[ ! "${token}" =~ [[:space:]] && "${token}" =~ ^[A-Za-z0-9._-]+$ ]]
+        return $?
+        ;;
+    esac
+}
+
+function field_hook_route_ip() {
+    local raw_item='' trimmed='' joined=''
+    local -a items=()
+    IFS=',' read -r -a items <<<"${FIELD_VALUE}"
+    for raw_item in "${items[@]}"; do
+        trimmed="${raw_item#"${raw_item%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -n "${trimmed}" ]] || continue
+        if ! valid_xray_route_ip_token "${trimmed}"; then
+            log_tip "$(t '.read.route_ip_invalid'): ${trimmed}" >&2
+            return 1
+        fi
+        joined+="${joined:+,}${trimmed}"
+    done
+    if [[ -z "${joined}" ]]; then
+        log_tip "$(t '.read.route_ip_invalid')" >&2
+        return 1
+    fi
+    FIELD_VALUE="${joined}"
+}
+
+function field_hook_route_domain() {
+    local raw_item='' trimmed='' joined=''
+    local -a items=()
+    IFS=',' read -r -a items <<<"${FIELD_VALUE}"
+    for raw_item in "${items[@]}"; do
+        trimmed="${raw_item#"${raw_item%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -n "${trimmed}" ]] || continue
+        if ! valid_xray_route_domain_token "${trimmed}"; then
+            log_tip "$(t '.read.route_domain_invalid'): ${trimmed}" >&2
+            return 1
+        fi
+        joined+="${joined:+,}${trimmed}"
+    done
+    if [[ -z "${joined}" ]]; then
+        log_tip "$(t '.read.route_domain_invalid')" >&2
+        return 1
+    fi
+    FIELD_VALUE="${joined}"
+}
 
 # The container publishes TCP only. A UDP-only node may share its number.
 function validate_warp_port_choice() {
@@ -1201,6 +1338,7 @@ function field_hook_short() {
 
 function field_hook_path() {
     local config_tag="${CONFIG_DATA['tag']:-}"
+    local cdn_backend="${XRAY_PREFILLED_CDN_BACKEND:-}"
 
     if protocol_uses_xhttp "${config_tag}"; then
         exec_check '--path-required' "${FIELD_VALUE}" || return 1
@@ -1208,7 +1346,9 @@ function field_hook_path() {
         exec_check '--path' "${FIELD_VALUE}" || return 1
     fi
     FIELD_VALUE="$(normalize_xhttp_path "${FIELD_VALUE}")"
-    if [[ "${config_tag,,}" == sni ]] && ! validate_nginx_xhttp_path "${FIELD_VALUE}"; then
+    [[ -n "${cdn_backend}" ]] || cdn_backend="$(get_cdn_backend)"
+    if { [[ "${config_tag,,}" == sni ]] || [[ "${config_tag,,}" == cdn && "${cdn_backend}" == nginx ]]; } &&
+        ! validate_nginx_xhttp_path "${FIELD_VALUE}"; then
         log_error "$(t ".${CUR_FILE}.nginx.path_invalid")" >&2
         return 1
     fi
@@ -1217,10 +1357,10 @@ function field_hook_path() {
 # =============================================================================
 # 函数名称: exec_read
 # 功能描述: 调用 core/read.sh 读取一个字段，并按 lib/protocols.sh 的字段表执行
-#           该字段的校验钩子；钩子返回非 0 时重新提问。
+#           该字段的校验钩子；钩子返回非 0 时重新提问。输入 !q 可取消当前流程。
 # 参数:
 #   $1: 字段名（= CONFIG_DATA 的键，见 lib/protocols.sh 的 FIELD_ORDER）
-# 返回值: 0-成功（结果写入 CONFIG_DATA） 1-read.sh 失败或字段未登记
+# 返回值: 0-成功（结果写入 CONFIG_DATA） 1-取消 / read.sh 失败或字段未登记
 # =============================================================================
 function exec_read() {
     local opt="${1:-}"
@@ -1237,12 +1377,17 @@ function exec_read() {
     while ${flag}; do
         # 调用 read.sh 脚本获取用户输入
         result="$(bash "${READ_PATH}" "--${opt}")" || return 1
+        if [[ "${result}" == '!q' ]]; then
+            return 1
+        fi
         FIELD_VALUE="${result}"
         hook="$(field_hook_name "${opt}")"
         # 没有钩子的字段原样使用 read.sh 的输出
         if [[ -z "${hook}" ]] || "${hook}"; then
             result="${FIELD_VALUE}"
             flag=false
+        else
+            log_tip "$(t '.handler.common.retry_or_cancel')" >&2
         fi
     done
     # 将最终的用户输入结果存储到 CONFIG_DATA 关联数组中
@@ -1270,6 +1415,7 @@ function print_multi_protocol_menu() {
     echo -e "${GREEN}6.${NC} $(t '.menu.protocol_config.option6')" >&2
     echo -e "${GREEN}7.${NC} $(t '.menu.protocol_config.option7')" >&2
     echo -e "----------------------------------------------------------" >&2
+    echo -e "${RED}0.${NC} $(t '.menu.protocol_config.option0')" >&2
 }
 
 function read_multi_protocol_tag() {
@@ -1286,13 +1432,19 @@ function read_multi_protocol_tag() {
             printf "\n" >&2
             return 1
         fi
+        choose="${choose#"${choose%%[![:space:]]*}"}"
+        choose="${choose%"${choose##*[![:space:]]}"}"
         choose="${choose:-1}"
 
         if [[ "${choose}" =~ ^[0-9]+$ ]]; then
-            choose="$(echo "${choose}" | sed 's/^0*//')"
+            choose="${choose#"${choose%%[!0]*}"}"
             choose="${choose:-0}"
         else
             choose=''
+        fi
+
+        if [[ "${choose}" == '0' ]]; then
+            return 1
         fi
 
         if config_tag="$(map_protocol_choice_to_tag "${choose}")" && [[ -n "${config_tag}" ]]; then
@@ -1446,79 +1598,113 @@ function read_multi_node_protocol_fields() {
 }
 
 function read_hy2_certificate_config() {
-    local cert_source server_ip fullchain privkey cert_server_name suggested_name
+    local cert_source server_ip fullchain privkey cert_server_name suggested_name retry_outer
 
     while true; do
-        log_config "$(t ".${CUR_FILE}.hy2_cert.prompt")" >&2
-        cert_source="$(read_line_or_abort)" || return 1
-        cert_source="${cert_source:-1}"
+        retry_outer=0
+        while true; do
+            log_config_prompt "$(t ".${CUR_FILE}.hy2_cert.prompt")"
+            cert_source="$(read_line_or_abort)" || return 1
+            cert_source="${cert_source#"${cert_source%%[![:space:]]*}"}"
+            cert_source="${cert_source%"${cert_source##*[![:space:]]}"}"
+            cert_source="${cert_source:-1}"
+            case "${cert_source}" in
+            0 | '!q') return 1 ;;
+            1 | 2 | 3) break ;;
+            *) log_tip "$(t ".${CUR_FILE}.hy2_cert.source_invalid")" >&2 ;;
+            esac
+        done
+
+        CONFIG_DATA['hy2_cert_source']="${cert_source}"
         case "${cert_source}" in
-        1 | 2 | 3) break ;;
-        *) log_tip "$(t ".${CUR_FILE}.hy2_cert.source_invalid")" >&2 ;;
+        1)
+            exec_read 'hy2-cert-domain' || return 1
+            CONFIG_DATA['hy2_cert_domain']="${CONFIG_DATA['hy2-cert-domain']}"
+            exec_read 'email' || return 1
+            CONFIG_DATA['hy2_cert_email']="${CONFIG_DATA['email']}"
+            return 0
+            ;;
+        2)
+            log_config "$(t ".${CUR_FILE}.hy2_cert.ip_prompt")" >&2
+            server_ip="$(curl -fsS4 --max-time 10 https://api.ipify.org 2>/dev/null || curl -fsS6 --max-time 10 https://api64.ipify.org 2>/dev/null)"
+            if [[ -z "${server_ip}" ]] || ! exec_check '--ip' "${server_ip}"; then
+                log_error "$(t ".${CUR_FILE}.hy2_cert.ip_fetch_fail")" >&2
+                return 1
+            fi
+            log_info "$(t ".${CUR_FILE}.hy2_cert.detected_ip") ${server_ip}" >&2
+            CONFIG_DATA['hy2_cert_domain']="${server_ip}"
+            exec_read 'email' || return 1
+            CONFIG_DATA['hy2_cert_email']="${CONFIG_DATA['email']}"
+            return 0
+            ;;
+        3)
+            while true; do
+                while true; do
+                    log_config_prompt "$(t ".${CUR_FILE}.hy2_cert.fullchain")"
+                    fullchain="$(read_line_or_abort)" || return 1
+                    fullchain="${fullchain#"${fullchain%%[![:space:]]*}"}"
+                    fullchain="${fullchain%"${fullchain##*[![:space:]]}"}"
+                    if [[ "${fullchain}" == '0' || "${fullchain}" == '!q' ]]; then
+                        retry_outer=1
+                        break
+                    fi
+                    [[ -f "${fullchain}" && -r "${fullchain}" ]] && break
+                    log_tip "$(t ".${CUR_FILE}.hy2_cert.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                done
+                [[ "${retry_outer}" -eq 1 ]] && break
+
+                while true; do
+                    log_config_prompt "$(t ".${CUR_FILE}.hy2_cert.privkey")"
+                    privkey="$(read_line_or_abort)" || return 1
+                    privkey="${privkey#"${privkey%%[![:space:]]*}"}"
+                    privkey="${privkey%"${privkey##*[![:space:]]}"}"
+                    if [[ "${privkey}" == '0' || "${privkey}" == '!q' ]]; then
+                        retry_outer=1
+                        break
+                    fi
+                    [[ -f "${privkey}" && -r "${privkey}" ]] && break
+                    log_tip "$(t ".${CUR_FILE}.hy2_cert.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                done
+                [[ "${retry_outer}" -eq 1 ]] && break
+
+                if ! validate_tls_certificate_pair "${fullchain}" "${privkey}"; then
+                    log_error "$(t ".${CUR_FILE}.hy2_cert.pair_invalid")" >&2
+                    log_tip "$(t '.handler.common.retry_or_cancel')" >&2
+                    continue
+                fi
+
+                suggested_name="$(extract_certificate_server_name "${fullchain}")"
+                while true; do
+                    log_config_prompt "$(t ".${CUR_FILE}.hy2_cert.server_name")${suggested_name:+ [${suggested_name}]}: "
+                    cert_server_name="$(read_line_or_abort)" || return 1
+                    cert_server_name="${cert_server_name#"${cert_server_name%%[![:space:]]*}"}"
+                    cert_server_name="${cert_server_name%"${cert_server_name##*[![:space:]]}"}"
+                    if [[ "${cert_server_name}" == '!q' ]]; then
+                        retry_outer=1
+                        break
+                    fi
+                    cert_server_name="${cert_server_name:-${suggested_name}}"
+                    if [[ -z "${cert_server_name}" ]] ||
+                        { ! exec_check '--ip' "${cert_server_name}" >/dev/null 2>&1 && ! exec_check '--domain-format' "${cert_server_name}" >/dev/null 2>&1; }; then
+                        log_tip "$(t ".${CUR_FILE}.hy2_cert.name_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                        continue
+                    fi
+                    if ! certificate_matches_server_name "${fullchain}" "${cert_server_name}"; then
+                        log_tip "$(t ".${CUR_FILE}.hy2_cert.name_mismatch") ($(t '.handler.common.cancel_hint'))" >&2
+                        continue
+                    fi
+                    break
+                done
+                [[ "${retry_outer}" -eq 1 ]] && break
+
+                CONFIG_DATA['hy2_cert_fullchain']="${fullchain}"
+                CONFIG_DATA['hy2_cert_privkey']="${privkey}"
+                CONFIG_DATA['hy2_cert_domain']="${cert_server_name}"
+                return 0
+            done
+            ;;
         esac
     done
-
-    CONFIG_DATA['hy2_cert_source']="${cert_source}"
-    case "${cert_source}" in
-    1)
-        exec_read 'hy2-cert-domain' || return 1
-        CONFIG_DATA['hy2_cert_domain']="${CONFIG_DATA['hy2-cert-domain']}"
-        exec_read 'email' || return 1
-        CONFIG_DATA['hy2_cert_email']="${CONFIG_DATA['email']}"
-        ;;
-    2)
-        log_config "$(t ".${CUR_FILE}.hy2_cert.ip_prompt")" >&2
-        server_ip="$(curl -fsS4 --max-time 10 https://api.ipify.org 2>/dev/null || curl -fsS6 --max-time 10 https://api64.ipify.org 2>/dev/null)"
-        if [[ -z "${server_ip}" ]] || ! exec_check '--ip' "${server_ip}"; then
-            log_error "$(t ".${CUR_FILE}.hy2_cert.ip_fetch_fail")" >&2
-            return 1
-        fi
-        log_info "$(t ".${CUR_FILE}.hy2_cert.detected_ip") ${server_ip}" >&2
-        CONFIG_DATA['hy2_cert_domain']="${server_ip}"
-        exec_read 'email' || return 1
-        CONFIG_DATA['hy2_cert_email']="${CONFIG_DATA['email']}"
-        ;;
-    3)
-        while true; do
-            log_config "$(t ".${CUR_FILE}.hy2_cert.fullchain")" >&2
-            fullchain="$(read_line_or_abort)" || return 1
-            fullchain="$(echo "${fullchain}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            [[ -f "${fullchain}" && -r "${fullchain}" ]] && break
-            log_tip "$(t ".${CUR_FILE}.hy2_cert.path_invalid")" >&2
-        done
-        while true; do
-            log_config "$(t ".${CUR_FILE}.hy2_cert.privkey")" >&2
-            privkey="$(read_line_or_abort)" || return 1
-            privkey="$(echo "${privkey}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            [[ -f "${privkey}" && -r "${privkey}" ]] && break
-            log_tip "$(t ".${CUR_FILE}.hy2_cert.path_invalid")" >&2
-        done
-        if ! validate_tls_certificate_pair "${fullchain}" "${privkey}"; then
-            log_error "$(t ".${CUR_FILE}.hy2_cert.pair_invalid")" >&2
-            return 1
-        fi
-
-        suggested_name="$(extract_certificate_server_name "${fullchain}")"
-        while true; do
-            log_config "$(t ".${CUR_FILE}.hy2_cert.server_name")${suggested_name:+ [${suggested_name}]}: " >&2
-            cert_server_name="$(read_line_or_abort)" || return 1
-            cert_server_name="${cert_server_name:-${suggested_name}}"
-            if [[ -z "${cert_server_name}" ]] ||
-                { ! exec_check '--ip' "${cert_server_name}" >/dev/null 2>&1 && ! exec_check '--domain-format' "${cert_server_name}" >/dev/null 2>&1; }; then
-                log_tip "$(t ".${CUR_FILE}.hy2_cert.name_invalid")" >&2
-                continue
-            fi
-            if ! certificate_matches_server_name "${fullchain}" "${cert_server_name}"; then
-                log_tip "$(t ".${CUR_FILE}.hy2_cert.name_mismatch")" >&2
-                continue
-            fi
-            break
-        done
-        CONFIG_DATA['hy2_cert_fullchain']="${fullchain}"
-        CONFIG_DATA['hy2_cert_privkey']="${privkey}"
-        CONFIG_DATA['hy2_cert_domain']="${cert_server_name}"
-        ;;
-    esac
 }
 
 function validate_tls_certificate_pair() {
@@ -1637,6 +1823,12 @@ function certificate_matches_server_name() {
     return 1
 }
 
+function has_custom_user_rules() {
+    local count='0'
+    count="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq '.rules // []' | user_route_rules | jq 'length' 2>/dev/null || echo 0)"
+    [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt 0 ]]
+}
+
 function handler_read_multi_xray_config() {
     local nodes='[]'
     local used_ports=()
@@ -1652,20 +1844,25 @@ function handler_read_multi_xray_config() {
     reset_config_data
     CONFIG_DATA['tag']='multi'
 
-    exec_read 'rules' || return 1
-    if [[ "${CONFIG_DATA['rules'],,}" != 'n' ]]; then
-        exec_read 'block-bt' || return 1
-        exec_read 'block-cn' || return 1
-        exec_read 'block-ad' || return 1
+    if has_custom_user_rules; then
+        exec_read 'rules' || return 1
+    else
+        CONFIG_DATA['rules']='N'
     fi
+    exec_read 'block-bt' || return 1
+    exec_read 'block-cn' || return 1
+    exec_read 'block-ad' || return 1
     local multi_rules="${CONFIG_DATA['rules']:-N}"
-    local multi_block_bt="${CONFIG_DATA['block-bt']:-N}"
-    local multi_block_cn="${CONFIG_DATA['block-cn']:-N}"
-    local multi_block_ad="${CONFIG_DATA['block-ad']:-N}"
+    local multi_block_bt="${CONFIG_DATA['block-bt']:-Y}"
+    local multi_block_cn="${CONFIG_DATA['block-cn']:-Y}"
+    local multi_block_ad="${CONFIG_DATA['block-ad']:-Y}"
 
     while true; do
-        echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.node_count_prompt")" >&2
-        read -r node_count || return 1
+        printf '%b[%s]%b %s ' "${GREEN}" "${multi_label}" "${NC}" "$(t ".${CUR_FILE}.multi.node_count_prompt")" >&2
+        node_count="$(read_line_or_abort)" || return 1
+        node_count="${node_count#"${node_count%%[![:space:]]*}"}"
+        node_count="${node_count%"${node_count##*[![:space:]]}"}"
+        [[ "${node_count}" == '0' || "${node_count}" == '!q' ]] && return 1
         node_count="${node_count:-2}"
         if [[ "${node_count}" =~ ^[0-9]{1,3}$ ]]; then
             node_count="$((10#${node_count}))"
@@ -1934,6 +2131,166 @@ function handler_routing() {
 }
 
 # =============================================================================
+# 函数名称: handler_routing_manage
+# 功能描述: 查看与删除已保存的自定义分流规则（block-ip / block-domain / warp-ip /
+#           warp-domain），并展示当前默认拦截开关状态（BT / CN / AD）。
+# 参数: 无
+# 返回值: 0-正常返回 1-失败
+# =============================================================================
+function handler_routing_manage() {
+    local bt_flag cn_flag ad_flag on_text off_text
+    local custom_rules entries_json entry_count idx=0
+    local choice='' target_idx='' answer='' parsed_answer=''
+    local del_tag='' del_field='' del_val=''
+    local previous_script_config='' previous_xray_config=''
+
+    on_text="${GREEN}$(t '.menu.status.enabled')${NC}"
+    off_text="${RED}$(t '.menu.status.disabled')${NC}"
+
+    while true; do
+        bt_flag="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.rules.bt // 0) | tonumber? // 0')"
+        cn_flag="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.rules.cn // 0) | tonumber? // 0')"
+        ad_flag="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.rules.ad // 0) | tonumber? // 0')"
+        custom_rules="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq '.rules // []' | user_route_rules)" || return 1
+        entries_json="$(printf '%s\n' "${custom_rules}" | jq -c '
+            [
+                .[] |
+                (.ruleTag // "") as $tag |
+                (
+                    ((.ip // [])[] | {tag:$tag, field:"ip", value:.}),
+                    ((.domain // [])[] | {tag:$tag, field:"domain", value:.}),
+                    ((.protocol // [])[] | {tag:$tag, field:"protocol", value:.})
+                )
+            ]
+        ')" || return 1
+        entry_count="$(printf '%s\n' "${entries_json}" | jq 'length')" || return 1
+
+        printf '\n' >&2
+        echo -e "------------------ $(t '.handler.routing_manage.title') ------------------" >&2
+        echo -e "$(t '.handler.routing_manage.default_blocks'): BT=$([[ "${bt_flag}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")  CN=$([[ "${cn_flag}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")  AD=$([[ "${ad_flag}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")" >&2
+        echo -e "------------------------------------------------------" >&2
+        if [[ "${entry_count}" -eq 0 ]]; then
+            log_tip "$(t '.handler.routing_manage.empty')" >&2
+        else
+            printf '%s\n' "${entries_json}" | jq -r '
+                to_entries[] |
+                [
+                    ((.key + 1) | tostring),
+                    (.value.tag | gsub("[\u0000-\u001f\u007f]"; "?")),
+                    (.value.value | tostring | gsub("[\u0000-\u001f\u007f]"; "?"))
+                ] | "  \(.[0])) [\(.[1])] \(.[2])"
+            ' >&2
+        fi
+        echo -e "------------------------------------------------------" >&2
+        echo -e "${GREEN}1.${NC} $(t '.handler.routing_manage.action_delete')" >&2
+        echo -e "${GREEN}2.${NC} $(t '.handler.routing_manage.action_clear')" >&2
+        echo -e "${RED}0.${NC} $(t '.menu.back')" >&2
+        log_config_prompt "$(t '.menu.choose') [0]: "
+        choice="$(read_line_or_abort)" || return 0
+        choice="${choice#"${choice%%[![:space:]]*}"}"
+        choice="${choice%"${choice##*[![:space:]]}"}"
+
+        case "${choice}" in
+        '' | 0) return 0 ;;
+        1)
+            if [[ "${entry_count}" -eq 0 ]]; then
+                log_tip "$(t '.handler.routing_manage.empty')" >&2
+                continue
+            fi
+            while true; do
+                log_config_prompt "$(t '.handler.routing_manage.delete_prompt') (1-${entry_count}, 0=$(t '.menu.xray_version.option0')): "
+                target_idx="$(read_line_or_abort)" || return 0
+                target_idx="${target_idx#"${target_idx%%[![:space:]]*}"}"
+                target_idx="${target_idx%"${target_idx##*[![:space:]]}"}"
+                [[ -z "${target_idx}" || "${target_idx}" == '0' ]] && break
+                if [[ "${target_idx}" =~ ^[1-9][0-9]{0,5}$ ]] && ((target_idx <= entry_count)); then
+                    idx=$((target_idx - 1))
+                    del_tag="$(printf '%s\n' "${entries_json}" | jq -r --argjson idx "${idx}" '.[$idx].tag')" || break
+                    del_field="$(printf '%s\n' "${entries_json}" | jq -r --argjson idx "${idx}" '.[$idx].field')" || break
+                    del_val="$(printf '%s\n' "${entries_json}" | jq -r --argjson idx "${idx}" '.[$idx].value')" || break
+                    previous_script_config="${SCRIPT_CONFIG}"
+                    SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq \
+                        --arg tag "${del_tag}" \
+                        --arg field "${del_field}" \
+                        --arg val "${del_val}" '
+                        .rules = (
+                            (.rules // []) | map(
+                                if (.ruleTag // "") == $tag then
+                                    (if (.[$field] | type) == "array" then
+                                        .[$field] = (.[$field] | map(select(. != $val)))
+                                    else . end) |
+                                    if (((.ip // []) | length) == 0 and ((.domain // []) | length) == 0 and ((.protocol // []) | length) == 0) then
+                                        empty
+                                    else . end
+                                else . end
+                            )
+                        )
+                    ')" || {
+                        SCRIPT_CONFIG="${previous_script_config}"
+                        break
+                    }
+                    if [[ -f "${XRAY_CONFIG_PATH}" ]]; then
+                        previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || {
+                            SCRIPT_CONFIG="${previous_script_config}"
+                            break
+                        }
+                        if apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
+                            log_config "$(t '.handler.routing_manage.deleted'): [${del_tag}] ${del_val}" >&2
+                        fi
+                    elif write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+                        log_config "$(t '.handler.routing_manage.deleted'): [${del_tag}] ${del_val}" >&2
+                    else
+                        SCRIPT_CONFIG="${previous_script_config}"
+                    fi
+                    break
+                fi
+                log_tip "$(t '.menu.invalid_choice')" >&2
+            done
+            ;;
+        2)
+            if [[ "${entry_count}" -eq 0 ]]; then
+                log_tip "$(t '.handler.routing_manage.empty')" >&2
+                continue
+            fi
+            while true; do
+                log_config_prompt "$(t '.handler.routing_manage.clear_confirm') [y/N]: "
+                answer="$(read_line_or_abort)" || return 0
+                if parsed_answer="$(parse_yes_no "${answer}" n)"; then
+                    break
+                fi
+                log_tip "$(t '.read.yes_no_invalid')" >&2
+            done
+            if [[ "${parsed_answer}" != 'y' ]]; then
+                log_tip "$(t '.handler.routing_manage.clear_cancelled')" >&2
+                continue
+            fi
+            previous_script_config="${SCRIPT_CONFIG}"
+            SCRIPT_CONFIG="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq '.rules = []')" || {
+                SCRIPT_CONFIG="${previous_script_config}"
+                continue
+            }
+            if [[ -f "${XRAY_CONFIG_PATH}" ]]; then
+                previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || {
+                    SCRIPT_CONFIG="${previous_script_config}"
+                    continue
+                }
+                if apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
+                    log_config "$(t '.handler.routing_manage.cleared')" >&2
+                fi
+            elif write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+                log_config "$(t '.handler.routing_manage.cleared')" >&2
+            else
+                SCRIPT_CONFIG="${previous_script_config}"
+            fi
+            ;;
+        *)
+            log_tip "$(t '.menu.invalid_choice')" >&2
+            ;;
+        esac
+    done
+}
+
+# =============================================================================
 # 函数名称: handler_reset_script_config
 # 功能描述: 重置脚本配置文件 (config.json) 中指定部分的字段。
 #           1. 根据目标配置部分 (xray/nginx) 调用 reset_json_fields。
@@ -1972,23 +2329,31 @@ function handler_reset_script_config() {
 # SNI mode forwards to a local Nginx socket, even though its state has a target.
 function check_mldsa65_targets() {
     local tag nodes result reason target sni total limit record required
+    local current_tag='' recover_choice='' new_target='' new_server_names=''
     local -a remote_tags=()
-    [[ "$(configured_mldsa65_enable)" == y ]] || return 0
+
     for tag in "${!PROTOCOL_CAPS[@]}"; do
         if [[ "${tag}" != sni ]] && protocol_uses_reality "${tag}"; then
             remote_tags+=("${tag}")
         fi
     done
-    nodes="$(jq -ce --args '
-        .xray | [if (.tag | ascii_downcase) == "multi" then .nodes[] else . end |
-            (.tag | ascii_downcase) as $tag | select($ARGS.positional | index($tag)) |
-            {target, serverNames}]
-    ' "${remote_tags[@]}" <<<"${SCRIPT_CONFIG}")" || return 1
-    [[ "${nodes}" != '[]' ]] || return 0
 
-    log_info "$(t '.handler.mldsa.checking')" >&2
-    if ! result="$(python3 "${PROJECT_ROOT}/lib/reality-cert.py" <<<"${nodes}")" ||
-        [[ ! "${result}" =~ ^[1-9][0-9]*$ ]]; then
+    while true; do
+        [[ "$(configured_mldsa65_enable)" == y ]] || return 0
+        nodes="$(jq -ce --args '
+            .xray | [if (.tag | ascii_downcase) == "multi" then .nodes[] else . end |
+                (.tag | ascii_downcase) as $tag | select($ARGS.positional | index($tag)) |
+                {target, serverNames}]
+        ' "${remote_tags[@]}" <<<"${SCRIPT_CONFIG}")" || return 1
+        [[ "${nodes}" != '[]' ]] || return 0
+
+        log_info "$(t '.handler.mldsa.checking')" >&2
+        if result="$(python3 "${PROJECT_ROOT}/lib/reality-cert.py" <<<"${nodes}")" &&
+            [[ "${result}" =~ ^[1-9][0-9]*$ ]]; then
+            log_info "$(t '.handler.mldsa.checked' | sed "s/{count}/${result}/g")" >&2
+            return 0
+        fi
+
         read -r reason target sni total limit record required <<<"${result}"
         case "${reason}" in
         short)
@@ -1999,9 +2364,136 @@ function check_mldsa65_targets() {
             ;;
         *) log_error "$(t '.handler.mldsa.invalid')" >&2 ;;
         esac
+
+        if [[ ! -t 0 || "${_XRAY_QUICK_INSTALL:-0}" == '1' ]]; then
+            return 1
+        fi
+
+        current_tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")"
+        if [[ "${current_tag,,}" != 'multi' ]]; then
+            while true; do
+                echo -e "  ${GREEN}1)${NC} $(t '.handler.mldsa.recover_change_target')" >&2
+                echo -e "  ${GREEN}2)${NC} $(t '.handler.mldsa.recover_disable')" >&2
+                echo -e "  ${RED}0)${NC} $(t '.menu.xray_version.option0')" >&2
+                log_config_prompt "$(t '.handler.mldsa.recover_prompt') "
+                recover_choice="$(read_line_or_abort)" || return 1
+                recover_choice="${recover_choice#"${recover_choice%%[![:space:]]*}"}"
+                recover_choice="${recover_choice%"${recover_choice##*[![:space:]]}"}"
+                case "${recover_choice}" in
+                0) return 1 ;;
+                1)
+                    exec_read 'target' || return 1
+                    new_target="${CONFIG_DATA['target']:-$(exec_generate '--target')}" || return 1
+                    new_server_names="$(exec_generate '--server-names' "${new_target}")" || return 1
+                    SCRIPT_CONFIG="$(jq \
+                        --arg target "${new_target}" \
+                        --argjson serverNames "${new_server_names}" \
+                        '.xray.target = $target | .xray.serverNames = $serverNames' <<<"${SCRIPT_CONFIG}")" || return 1
+                    break
+                    ;;
+                2)
+                    SCRIPT_CONFIG="$(jq '.xray.mldsa65Enable = "n"' <<<"${SCRIPT_CONFIG}")" || return 1
+                    CONFIG_DATA['mldsa65_enable']='n'
+                    log_tip "$(t '.handler.mldsa.recover_disabled')" >&2
+                    return 0
+                    ;;
+                *) log_tip "$(t '.menu.invalid_choice')" >&2 ;;
+                esac
+            done
+        else
+            while true; do
+                echo -e "  ${GREEN}1)${NC} $(t '.handler.mldsa.recover_disable')" >&2
+                echo -e "  ${RED}0)${NC} $(t '.menu.xray_version.option0')" >&2
+                log_config_prompt "$(t '.handler.mldsa.recover_prompt') "
+                recover_choice="$(read_line_or_abort)" || return 1
+                recover_choice="${recover_choice#"${recover_choice%%[![:space:]]*}"}"
+                recover_choice="${recover_choice%"${recover_choice##*[![:space:]]}"}"
+                case "${recover_choice}" in
+                0) return 1 ;;
+                1)
+                    SCRIPT_CONFIG="$(jq '.xray.mldsa65Enable = "n"' <<<"${SCRIPT_CONFIG}")" || return 1
+                    CONFIG_DATA['mldsa65_enable']='n'
+                    log_tip "$(t '.handler.mldsa.recover_disabled')" >&2
+                    return 0
+                    ;;
+                *) log_tip "$(t '.menu.invalid_choice')" >&2 ;;
+                esac
+            done
+        fi
+    done
+}
+
+function confirm_protocol_install_summary() {
+    [[ -t 0 && "${_XRAY_QUICK_INSTALL:-0}" != '1' ]] || return 0
+
+    local tag='' port='' node_count='' vless_enc='' mldsa=''
+    local bt='' cn='' ad='' reset='' answer='' parsed=''
+    local on_text off_text
+    on_text="${GREEN}$(t '.menu.status.enabled')${NC}"
+    off_text="${RED}$(t '.menu.status.disabled')${NC}"
+
+    tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")"
+    port="$(jq -r '.xray.port // ""' <<<"${SCRIPT_CONFIG}")"
+    vless_enc="$(jq -r '.xray.vlessEncEnable // ""' <<<"${SCRIPT_CONFIG}")"
+    mldsa="$(jq -r '.xray.mldsa65Enable // ""' <<<"${SCRIPT_CONFIG}")"
+    bt="$(jq -r '(.xray.rules.bt // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")"
+    cn="$(jq -r '(.xray.rules.cn // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")"
+    ad="$(jq -r '(.xray.rules.ad // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")"
+    reset="$(jq -r '(.xray.rules.reset // 0) | tonumber? // 0' <<<"${SCRIPT_CONFIG}")"
+
+    printf '\n' >&2
+    echo -e "------------------ $(t '.handler.summary.title') ------------------" >&2
+    echo -e "  $(t '.handler.summary.protocol'): ${GREEN}${tag}${NC}" >&2
+    if [[ "${tag,,}" == 'multi' ]]; then
+        node_count="$(jq -r '(.xray.nodes // []) | length' <<<"${SCRIPT_CONFIG}")"
+        echo -e "  $(t '.handler.summary.nodes'): ${node_count}" >&2
+        jq -r '.xray.nodes[]? | "    - \(.name) (\(.tag), :\(.port))"' <<<"${SCRIPT_CONFIG}" >&2
+    elif jq -e '.xray.xdns != null' <<<"${SCRIPT_CONFIG}" >/dev/null 2>&1; then
+        echo -e "  $(t '.handler.summary.port'): UDP 53 (XDNS)" >&2
+    elif [[ "${tag,,}" == 'cdn' || "${tag,,}" == 'sni' ]]; then
+        echo -e "  $(t '.handler.summary.port'): 443" >&2
+    elif [[ -n "${port}" ]]; then
+        echo -e "  $(t '.handler.summary.port'): ${port}" >&2
+    fi
+    if [[ "${tag,,}" == 'cdn' && -n "${XRAY_PREFILLED_CDN_BACKEND:-}" ]]; then
+        echo -e "  $(t '.handler.summary.cdn_backend'): ${XRAY_PREFILLED_CDN_BACKEND}" >&2
+    fi
+    if [[ -n "${XRAY_PREFILLED_WEB_BACKEND:-}" ]]; then
+        echo -e "  $(t '.handler.summary.web_backend'): ${XRAY_PREFILLED_WEB_BACKEND}" >&2
+    fi
+    if [[ -n "${XRAY_PREFILLED_NGINX_MODE:-}" ]]; then
+        local mode_text
+        if [[ "${XRAY_PREFILLED_NGINX_MODE}" == '1' ]]; then
+            mode_text="$(t '.handler.nginx.install_mode_prebuilt')"
+        else
+            mode_text="$(t '.handler.nginx.install_mode_compile')"
+        fi
+        echo -e "  $(t '.handler.summary.nginx_mode'): ${mode_text}" >&2
+    fi
+    if [[ -n "${vless_enc}" ]]; then
+        echo -e "  VLESS Encryption: $([[ "${vless_enc,,}" == 'y' ]] && echo "${on_text}" || echo "${off_text}")" >&2
+    fi
+    if [[ -n "${mldsa}" ]]; then
+        echo -e "  ML-DSA-65: $([[ "${mldsa,,}" == 'y' ]] && echo "${on_text}" || echo "${off_text}")" >&2
+    fi
+    echo -e "  $(t '.handler.summary.default_blocks'): BT=$([[ "${bt}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")  CN=$([[ "${cn}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")  AD=$([[ "${ad}" -eq 1 ]] && echo "${on_text}" || echo "${off_text}")" >&2
+    if [[ "${reset}" -eq 1 ]]; then
+        echo -e "  $(t '.handler.summary.custom_rules'): ${YELLOW}$(t '.handler.summary.custom_rules_reset')${NC}" >&2
+    fi
+    echo -e "------------------------------------------------------" >&2
+
+    while true; do
+        log_config_prompt "$(t '.handler.summary.confirm') [Y/n]: "
+        answer="$(read_line_or_abort)" || return 1
+        if parsed="$(parse_yes_no "${answer}" y)"; then
+            break
+        fi
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+    done
+    if [[ "${parsed}" != 'y' ]]; then
+        log_tip "$(t '.handler.summary.cancelled')" >&2
         return 1
     fi
-    log_info "$(t '.handler.mldsa.checked' | sed "s/{count}/${result}/g")" >&2
 }
 
 # Check a currently installed core before replacing any settings. On the first
@@ -2011,6 +2503,7 @@ function save_protocol_settings() {
     if [[ -x "${XRAY_BIN_PATH}" ]]; then
         prepare_xdns_runtime y || return 1
     fi
+    confirm_protocol_install_summary || return 1
     runtime_guard_assert_current || return 1
     write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"
 }
@@ -2066,21 +2559,20 @@ function handler_script_config() {
     # 获取配置标签
     local CONFIG_TAG="${1:-${CONFIG_DATA['tag']}}"
     # 获取规则状态
-    local XRAY_RULES_STATUS="${CONFIG_DATA['rules']}"
+    local XRAY_RULES_STATUS="${CONFIG_DATA['rules']:-}"
     # 获取 block bt 状态
-    local XRAY_RULES_BT="${CONFIG_DATA['block-bt']}"
+    local XRAY_RULES_BT="${CONFIG_DATA['block-bt']:-}"
     # 获取 block cn 状态
-    local XRAY_RULES_CN="${CONFIG_DATA['block-cn']}"
+    local XRAY_RULES_CN="${CONFIG_DATA['block-cn']:-}"
     # 获取 block ad 状态
-    local XRAY_RULES_AD="${CONFIG_DATA['block-ad']}"
+    local XRAY_RULES_AD="${CONFIG_DATA['block-ad']:-}"
     if protocol_is_multi_config "${CONFIG_TAG}"; then
         local MULTI_NODES="${CONFIG_DATA['nodes_json']:-[]}"
-        # 只有用户显式回答 y 才算「重置规则」：字段未提问（例如 rules=n 时不再追问
-        # block-*）留下的空值不能当成 y，否则会静默清空已保存的自定义规则。
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg reset "${XRAY_RULES_STATUS,,}" ' if $reset == "y" then (.xray.rules.reset = 1 | .xray.rules.resetBy = (.version // "")) else (.xray.rules.reset = 0 | .xray.rules.resetBy = "") end ')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg bt "${XRAY_RULES_BT,,}" ' if $bt == "y" then .xray.rules.bt = 1 else .xray.rules.bt = 0 end ')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cn "${XRAY_RULES_CN,,}" ' if $cn == "y" then .xray.rules.cn = 1 else .xray.rules.cn = 0 end ')"
-        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ad "${XRAY_RULES_AD,,}" ' if $ad == "y" then .xray.rules.ad = 1 else .xray.rules.ad = 0 end ')"
+        # 只有用户显式回答 y/yes 才算「重置自定义规则」；bt/cn/ad 留空时保留原配置值，不再静默归零。
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg reset "${XRAY_RULES_STATUS,,}" ' if ($reset == "y" or $reset == "yes") then (.xray.rules.reset = 1 | .xray.rules.resetBy = (.version // "")) else (.xray.rules.reset = 0 | .xray.rules.resetBy = "") end ')"
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg bt "${XRAY_RULES_BT,,}" ' if ($bt == "y" or $bt == "yes") then .xray.rules.bt = 1 elif ($bt == "n" or $bt == "no") then .xray.rules.bt = 0 else .xray.rules.bt = ((.xray.rules.bt // 0) | tonumber? // 0) end ')"
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cn "${XRAY_RULES_CN,,}" ' if ($cn == "y" or $cn == "yes") then .xray.rules.cn = 1 elif ($cn == "n" or $cn == "no") then .xray.rules.cn = 0 else .xray.rules.cn = ((.xray.rules.cn // 0) | tonumber? // 0) end ')"
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ad "${XRAY_RULES_AD,,}" ' if ($ad == "y" or $ad == "yes") then .xray.rules.ad = 1 elif ($ad == "n" or $ad == "no") then .xray.rules.ad = 0 else .xray.rules.ad = ((.xray.rules.ad // 0) | tonumber? // 0) end ')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg tag "${CONFIG_TAG}" '.xray.tag = $tag')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --argjson nodes "${MULTI_NODES}" '.xray.nodes = $nodes')"
         SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.port = ((.xray.nodes[0].port // 443) | tonumber)')"
@@ -2155,14 +2647,11 @@ function handler_script_config() {
     local CDN_DOMAIN="${CONFIG_DATA['cdn']:-}"
     local CDN_DOWN_DOMAIN="${CONFIG_DATA['cdn-down']:-}"
     local CA_EMAIL="${CONFIG_DATA['email']}"
-    # 更新脚本配置中的规则状态
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg reset "${XRAY_RULES_STATUS,,}" ' if $reset == "y" then (.xray.rules.reset = 1 | .xray.rules.resetBy = (.version // "")) else (.xray.rules.reset = 0 | .xray.rules.resetBy = "") end ')"
-    # 更新脚本配置中的 block bt 状态
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg bt "${XRAY_RULES_BT,,}" ' if $bt == "y" then .xray.rules.bt = 1 else .xray.rules.bt = 0 end ')"
-    # 更新脚本配置中的 block cn 状态
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cn "${XRAY_RULES_CN,,}" ' if $cn == "y" then .xray.rules.cn = 1 else .xray.rules.cn = 0 end ')"
-    # 更新脚本配置中的 block ad 状态
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ad "${XRAY_RULES_AD,,}" ' if $ad == "y" then .xray.rules.ad = 1 else .xray.rules.ad = 0 end ')"
+    # 更新脚本配置中的规则状态；bt/cn/ad 留空时保留原配置值，不再静默归零
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg reset "${XRAY_RULES_STATUS,,}" ' if ($reset == "y" or $reset == "yes") then (.xray.rules.reset = 1 | .xray.rules.resetBy = (.version // "")) else (.xray.rules.reset = 0 | .xray.rules.resetBy = "") end ')"
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg bt "${XRAY_RULES_BT,,}" ' if ($bt == "y" or $bt == "yes") then .xray.rules.bt = 1 elif ($bt == "n" or $bt == "no") then .xray.rules.bt = 0 else .xray.rules.bt = ((.xray.rules.bt // 0) | tonumber? // 0) end ')"
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cn "${XRAY_RULES_CN,,}" ' if ($cn == "y" or $cn == "yes") then .xray.rules.cn = 1 elif ($cn == "n" or $cn == "no") then .xray.rules.cn = 0 else .xray.rules.cn = ((.xray.rules.cn // 0) | tonumber? // 0) end ')"
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg ad "${XRAY_RULES_AD,,}" ' if ($ad == "y" or $ad == "yes") then .xray.rules.ad = 1 elif ($ad == "n" or $ad == "no") then .xray.rules.ad = 0 else .xray.rules.ad = ((.xray.rules.ad // 0) | tonumber? // 0) end ')"
     # 根据配置标签更新特定字段
     case "${CONFIG_TAG,,}" in
     trojan)
@@ -3155,50 +3644,56 @@ function handler_xray_config() {
 # =============================================================================
 function run_vlessenc_choice() {
     local eof_default="${1:-}"
-    local vless_enc_reply
-    log_config "$(t ".${CUR_FILE}.vless_enc.prompt")" >&2
-    if ! read -r vless_enc_reply && [[ -z "${vless_enc_reply}" ]]; then
-        [[ -n "${eof_default}" ]] || return 1
-        vless_enc_reply="${eof_default}"
-    fi
-    vless_enc_reply="${vless_enc_reply:-n}"
-    if [[ "${vless_enc_reply,,}" == "y" ]]; then
-        CONFIG_DATA['vless_enc_enable']="y"
-    else
-        CONFIG_DATA['vless_enc_enable']="n"
-    fi
+    local vless_enc_reply='' parsed=''
+    while true; do
+        log_config_prompt "$(t ".${CUR_FILE}.vless_enc.prompt")"
+        if ! IFS= read -r vless_enc_reply && [[ -z "${vless_enc_reply}" ]]; then
+            printf '\n' >&2
+            [[ -n "${eof_default}" ]] || return 1
+            vless_enc_reply="${eof_default}"
+        fi
+        if parsed="$(parse_yes_no "${vless_enc_reply}" n)"; then
+            CONFIG_DATA['vless_enc_enable']="${parsed}"
+            return 0
+        fi
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+    done
 }
 
 function run_mldsa65_choice() {
     local eof_default="${1:-}"
-    local mldsa65_reply
-    log_config "$(t ".${CUR_FILE}.mldsa.prompt")" >&2
-    if ! read -r mldsa65_reply && [[ -z "${mldsa65_reply}" ]]; then
-        [[ -n "${eof_default}" ]] || return 1
-        mldsa65_reply="${eof_default}"
-    fi
-    mldsa65_reply="${mldsa65_reply:-n}"
-    if [[ "${mldsa65_reply,,}" == 'y' ]]; then
-        CONFIG_DATA['mldsa65_enable']='y'
-    else
-        CONFIG_DATA['mldsa65_enable']='n'
-    fi
+    local mldsa65_reply='' parsed=''
+    while true; do
+        log_config_prompt "$(t ".${CUR_FILE}.mldsa.prompt")"
+        if ! IFS= read -r mldsa65_reply && [[ -z "${mldsa65_reply}" ]]; then
+            printf '\n' >&2
+            [[ -n "${eof_default}" ]] || return 1
+            mldsa65_reply="${eof_default}"
+        fi
+        if parsed="$(parse_yes_no "${mldsa65_reply}" n)"; then
+            CONFIG_DATA['mldsa65_enable']="${parsed}"
+            return 0
+        fi
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+    done
 }
 
 function run_github_proxy_choice() {
     local eof_default="${1:-}"
-    local github_proxy_reply
-    log_config "$(t ".${CUR_FILE}.gh_proxy.prompt")" >&2
-    if ! read -r github_proxy_reply && [[ -z "${github_proxy_reply}" ]]; then
-        [[ -n "${eof_default}" ]] || return 1
-        github_proxy_reply="${eof_default}"
-    fi
-    github_proxy_reply="${github_proxy_reply:-n}"
-    if [[ "${github_proxy_reply,,}" == 'y' ]]; then
-        CONFIG_DATA['github_proxy']='y'
-    else
-        CONFIG_DATA['github_proxy']='n'
-    fi
+    local github_proxy_reply='' parsed=''
+    while true; do
+        log_config_prompt "$(t ".${CUR_FILE}.gh_proxy.prompt")"
+        if ! IFS= read -r github_proxy_reply && [[ -z "${github_proxy_reply}" ]]; then
+            printf '\n' >&2
+            [[ -n "${eof_default}" ]] || return 1
+            github_proxy_reply="${eof_default}"
+        fi
+        if parsed="$(parse_yes_no "${github_proxy_reply}" n)"; then
+            CONFIG_DATA['github_proxy']="${parsed}"
+            return 0
+        fi
+        log_tip "$(t '.read.yes_no_invalid')" >&2
+    done
 }
 
 function generate_vless_key_pair() {
@@ -3251,13 +3746,14 @@ function handler_read_xray_config() {
     fi
     # 将配置标签存储到 CONFIG_DATA
     CONFIG_DATA['tag']="${CONFIG_TAG}"
-    exec_read 'rules' || return 1
-    # 如果规则状态不是 'n'，则读取阻止选项
-    if [[ "${CONFIG_DATA['rules'],,}" != 'n' ]]; then
-        exec_read 'block-bt' || return 1
-        exec_read 'block-cn' || return 1
-        exec_read 'block-ad' || return 1
+    if has_custom_user_rules; then
+        exec_read 'rules' || return 1
+    else
+        CONFIG_DATA['rules']='N'
     fi
+    exec_read 'block-bt' || return 1
+    exec_read 'block-cn' || return 1
+    exec_read 'block-ad' || return 1
     if [[ "${CONFIG_TAG,,}" == mkcp ]]; then
         read_mkcp_transport || return 1
     fi
@@ -4249,39 +4745,80 @@ function handler_cdn_direct_cert_role() {
         fi
     fi
 
-    while [[ ! "${source}" =~ ^[12]$ ]]; do
-        local cert_prompt='prompt_cdn_direct'
-        [[ "${role}" == 'cdnDown' ]] && cert_prompt='prompt_cdn_down_direct'
-        log_config "$(t ".${CUR_FILE}.cert_source.${cert_prompt}")" >&2
-        source="$(read_line_or_abort)" || return 1
-        source="${source:-1}"
-        if [[ ! "${source}" =~ ^[12]$ ]]; then
-            log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
+    local retry_source=0
+    while true; do
+        retry_source=0
+        while [[ ! "${source}" =~ ^[12]$ ]]; do
+            local cert_prompt='prompt_cdn_direct'
+            [[ "${role}" == 'cdnDown' ]] && cert_prompt='prompt_cdn_down_direct'
+            log_config_prompt "$(t ".${CUR_FILE}.cert_source.${cert_prompt}")"
+            source="$(read_line_or_abort)" || return 1
+            source="${source#"${source%%[![:space:]]*}"}"
+            source="${source%"${source##*[![:space:]]}"}"
+            source="${source:-1}"
+            if [[ "${source}" == '0' || "${source}" == '!q' ]]; then
+                return 1
+            fi
+            if [[ ! "${source}" =~ ^[12]$ ]]; then
+                log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
+            fi
+        done
+        cert_dir="$(get_cdn_direct_cert_dir "${domain}" "${source}")" || return 1
+
+        if [[ "${source}" == '2' ]]; then
+            while true; do
+                while [[ -z "${custom_fullchain}" || ! -r "${custom_fullchain}" ]]; do
+                    log_config_prompt "$(t ".${CUR_FILE}.cert_source.fullchain")"
+                    custom_fullchain="$(read_line_or_abort)" || return 1
+                    custom_fullchain="${custom_fullchain#"${custom_fullchain%%[![:space:]]*}"}"
+                    custom_fullchain="${custom_fullchain%"${custom_fullchain##*[![:space:]]}"}"
+                    if [[ "${custom_fullchain}" == '0' || "${custom_fullchain}" == '!q' ]]; then
+                        retry_source=1
+                        source=''
+                        custom_fullchain=''
+                        custom_privkey=''
+                        break
+                    fi
+                    [[ -r "${custom_fullchain}" ]] ||
+                        log_tip "$(t ".${CUR_FILE}.cert_source.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                done
+                [[ "${retry_source}" -eq 1 ]] && break
+                while [[ -z "${custom_privkey}" || ! -r "${custom_privkey}" ]]; do
+                    log_config_prompt "$(t ".${CUR_FILE}.cert_source.privkey")"
+                    custom_privkey="$(read_line_or_abort)" || return 1
+                    custom_privkey="${custom_privkey#"${custom_privkey%%[![:space:]]*}"}"
+                    custom_privkey="${custom_privkey%"${custom_privkey##*[![:space:]]}"}"
+                    if [[ "${custom_privkey}" == '0' || "${custom_privkey}" == '!q' ]]; then
+                        retry_source=1
+                        source=''
+                        custom_fullchain=''
+                        custom_privkey=''
+                        break
+                    fi
+                    [[ -r "${custom_privkey}" ]] ||
+                        log_tip "$(t ".${CUR_FILE}.cert_source.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                done
+                [[ "${retry_source}" -eq 1 ]] && break
+                if install_custom_xray_certificate_pair \
+                    "${custom_fullchain}" "${custom_privkey}" "${domain}" \
+                    "${cert_dir}"; then
+                    break
+                fi
+                log_error "$(t ".${CUR_FILE}.cdn_direct.cert_invalid")" >&2
+                if [[ "${action}" == 'renew' || "${action}" == 'install' ]]; then
+                    return 1
+                fi
+                log_tip "$(t '.handler.common.retry_or_cancel')" >&2
+                custom_fullchain=''
+                custom_privkey=''
+            done
+            [[ "${retry_source}" -eq 1 ]] && continue
         fi
+        break
     done
-    cert_dir="$(get_cdn_direct_cert_dir "${domain}" "${source}")" || return 1
 
     if [[ "${source}" == '2' ]]; then
-        while [[ -z "${custom_fullchain}" || ! -r "${custom_fullchain}" ]]; do
-            log_config "$(t ".${CUR_FILE}.cert_source.fullchain")" >&2
-            custom_fullchain="$(read_line_or_abort)" || return 1
-            custom_fullchain="$(echo "${custom_fullchain}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            [[ -r "${custom_fullchain}" ]] ||
-                log_tip "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-        done
-        while [[ -z "${custom_privkey}" || ! -r "${custom_privkey}" ]]; do
-            log_config "$(t ".${CUR_FILE}.cert_source.privkey")" >&2
-            custom_privkey="$(read_line_or_abort)" || return 1
-            custom_privkey="$(echo "${custom_privkey}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            [[ -r "${custom_privkey}" ]] ||
-                log_tip "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-        done
-        if ! install_custom_xray_certificate_pair \
-                "${custom_fullchain}" "${custom_privkey}" "${domain}" \
-                "${cert_dir}"; then
-            log_error "$(t ".${CUR_FILE}.cdn_direct.cert_invalid")" >&2
-            return 1
-        fi
+        :
     else
         if [[ "${action}" == 'renew' ]]; then
             managed_acme_domain="$(acme_main_domain_for_name "${domain}" 2>/dev/null || true)"
@@ -6139,9 +6676,13 @@ function handler_reset_warp() {
         while true; do
             echo -e "  ${GREEN}1)${NC} $(t ".${CUR_FILE}.warp.reset_mode_keep")" >&2
             echo -e "  ${GREEN}2)${NC} $(t ".${CUR_FILE}.warp.reset_mode_new")" >&2
-            log_config "$(t ".${CUR_FILE}.warp.reset_mode_prompt")" >&2
+            echo -e "  ${RED}0)${NC} $(t '.menu.xray_version.option0')" >&2
+            log_config_prompt "$(t ".${CUR_FILE}.warp.reset_mode_prompt")"
             mode_reply="$(read_line_or_abort)" || return 1
+            mode_reply="${mode_reply#"${mode_reply%%[![:space:]]*}"}"
+            mode_reply="${mode_reply%"${mode_reply##*[![:space:]]}"}"
             case "${mode_reply:-1}" in
+            0) return 0 ;;
             1)
                 reset_mode='keep'
                 break
@@ -6245,24 +6786,37 @@ function handler_nginx_install() {
     # 检查 nginx 命令是否存在
     if [[ ! -x /usr/sbin/nginx ]] || ! nginx_candidate_version /usr/sbin/nginx >/dev/null; then
         fresh=1
-        local install_mode_reply
-        while true; do
-            log_config "$(t ".${CUR_FILE}.nginx.install_mode_prompt")" >&2
-            echo -e "  ${GREEN}1)${NC} $(t ".${CUR_FILE}.nginx.install_mode_prebuilt")" >&2
-            echo -e "  ${GREEN}2)${NC} $(t ".${CUR_FILE}.nginx.install_mode_compile")" >&2
-            install_mode_reply="$(read_line_or_abort)" || return 1
-            install_mode_reply="${install_mode_reply:-1}"
-            [[ "${install_mode_reply}" =~ ^[12]$ ]] && break
-            log_tip "$(t ".${CUR_FILE}.nginx.install_mode_invalid")" >&2
-        done
+        local install_mode_reply="${XRAY_PREFILLED_NGINX_MODE:-}" parsed_compile=''
+        if [[ ! "${install_mode_reply}" =~ ^[12]$ ]]; then
+            while true; do
+                log_config "$(t ".${CUR_FILE}.nginx.install_mode_prompt")" >&2
+                echo -e "  ${GREEN}1)${NC} $(t ".${CUR_FILE}.nginx.install_mode_prebuilt")" >&2
+                echo -e "  ${GREEN}2)${NC} $(t ".${CUR_FILE}.nginx.install_mode_compile")" >&2
+                echo -e "  ${RED}0)${NC} $(t ".${CUR_FILE}.nginx.install_mode_cancel")" >&2
+                log_config_prompt "$(t '.menu.choose') [1]: "
+                install_mode_reply="$(read_line_or_abort)" || return 1
+                install_mode_reply="${install_mode_reply#"${install_mode_reply%%[![:space:]]*}"}"
+                install_mode_reply="${install_mode_reply%"${install_mode_reply##*[![:space:]]}"}"
+                install_mode_reply="${install_mode_reply:-1}"
+                [[ "${install_mode_reply}" == '0' ]] && return 1
+                [[ "${install_mode_reply}" =~ ^[12]$ ]] && break
+                log_tip "$(t ".${CUR_FILE}.nginx.install_mode_invalid")" >&2
+            done
+        fi
 
         if [[ "${install_mode_reply}" == "1" ]]; then
             local status=0
             bash "${NGINX_PATH}" --install --prebuilt || status=$?
             if [[ "${status}" == 78 ]]; then
-                log_config "$(t '.nginx.prebuilt.compile_prompt')" >&2
-                install_mode_reply="$(read_line_or_abort)" || return 1
-                [[ "${install_mode_reply,,}" == y ]] || return 1
+                while true; do
+                    log_config_prompt "$(t '.nginx.prebuilt.compile_prompt') "
+                    install_mode_reply="$(read_line_or_abort)" || return 1
+                    if parsed_compile="$(parse_yes_no "${install_mode_reply}" n)"; then
+                        break
+                    fi
+                    log_tip "$(t '.read.yes_no_invalid')" >&2
+                done
+                [[ "${parsed_compile}" == 'y' ]] || return 1
                 bash "${NGINX_PATH}" --install --brotli || return 1
             elif [[ "${status}" != 0 ]]; then
                 return 1
@@ -7232,61 +7786,97 @@ function read_domain_certificate_inputs() {
         fi
     fi
 
-    while [[ ! "${cert_source_reply}" =~ ^[12]$ ]]; do
-        if [[ -n "${cert_source_reply}" ]]; then
-            log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
+    local retry_source=0
+    while true; do
+        retry_source=0
+        while [[ ! "${cert_source_reply}" =~ ^[12]$ ]]; do
+            if [[ -n "${cert_source_reply}" ]]; then
+                log_tip "$(t ".${CUR_FILE}.cert_source.source_invalid")" >&2
+            fi
+            local cert_prompt_key='prompt_cdn'
+            if [[ "${CONFIG_TAG,,}" == 'sni' && "${target_domain}" == 'domain' ]]; then
+                cert_prompt_key='prompt_sni_domain'
+            elif [[ "${CONFIG_TAG,,}" == 'sni' ]]; then
+                cert_prompt_key='prompt_sni_cdn'
+            elif [[ "${target_domain}" == 'cdnDown' ]]; then
+                cert_prompt_key='prompt_cdn_down'
+            fi
+            log_config_prompt "$(t ".${CUR_FILE}.cert_source.${cert_prompt_key}")"
+            cert_source_reply="$(read_line_or_abort)" || return 1
+            cert_source_reply="${cert_source_reply#"${cert_source_reply%%[![:space:]]*}"}"
+            cert_source_reply="${cert_source_reply%"${cert_source_reply##*[![:space:]]}"}"
+            cert_source_reply="${cert_source_reply:-1}"
+            if [[ "${cert_source_reply}" == '0' || "${cert_source_reply}" == '!q' ]]; then
+                return 1
+            fi
+        done
+        if [[ "${cert_source_reply}" == "2" ]]; then
+            local user_fullchain="${cached_fullchain}"
+            local user_privkey="${cached_privkey}"
+            while true; do
+                if [[ -z "${user_fullchain}" || -z "${user_privkey}" || ! -r "${user_fullchain}" || ! -r "${user_privkey}" ]]; then
+                    while true; do
+                        log_config_prompt "$(t ".${CUR_FILE}.cert_source.fullchain")"
+                        user_fullchain="$(read_line_or_abort)" || return 1
+                        user_fullchain="${user_fullchain#"${user_fullchain%%[![:space:]]*}"}"
+                        user_fullchain="${user_fullchain%"${user_fullchain##*[![:space:]]}"}"
+                        if [[ "${user_fullchain}" == '0' || "${user_fullchain}" == '!q' ]]; then
+                            retry_source=1
+                            cert_source_reply=''
+                            cached_fullchain=''
+                            cached_privkey=''
+                            break
+                        fi
+                        [[ -z "${user_fullchain}" ]] && continue
+                        if [[ ! -r "${user_fullchain}" ]]; then
+                            log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                            continue
+                        fi
+                        break
+                    done
+                    [[ "${retry_source}" -eq 1 ]] && break
+                    while true; do
+                        log_config_prompt "$(t ".${CUR_FILE}.cert_source.privkey")"
+                        user_privkey="$(read_line_or_abort)" || return 1
+                        user_privkey="${user_privkey#"${user_privkey%%[![:space:]]*}"}"
+                        user_privkey="${user_privkey%"${user_privkey##*[![:space:]]}"}"
+                        if [[ "${user_privkey}" == '0' || "${user_privkey}" == '!q' ]]; then
+                            retry_source=1
+                            cert_source_reply=''
+                            cached_fullchain=''
+                            cached_privkey=''
+                            break
+                        fi
+                        [[ -z "${user_privkey}" ]] && continue
+                        if [[ ! -r "${user_privkey}" ]]; then
+                            log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid") ($(t '.handler.common.cancel_hint'))" >&2
+                            continue
+                        fi
+                        break
+                    done
+                    [[ "${retry_source}" -eq 1 ]] && break
+                fi
+                if validate_cdn_direct_certificate "${user_fullchain}" "${user_privkey}" "${new_domain}"; then
+                    cached_fullchain="${user_fullchain}"
+                    cached_privkey="${user_privkey}"
+                    return 0
+                fi
+                log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
+                log_tip "$(t '.handler.common.retry_or_cancel')" >&2
+                user_fullchain=''
+                user_privkey=''
+                cached_fullchain=''
+                cached_privkey=''
+            done
+            [[ "${retry_source}" -eq 1 ]] && continue
+        else
+            cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
+            if [[ "${cert_reuse_choice}" == new && -z "$(jq -r '.nginx.ca // ""' <<<"${SCRIPT_CONFIG}")" ]]; then
+                exec_read email || return 1
+            fi
+            return 0
         fi
-        local cert_prompt_key='prompt_cdn'
-        if [[ "${CONFIG_TAG,,}" == 'sni' && "${target_domain}" == 'domain' ]]; then
-            cert_prompt_key='prompt_sni_domain'
-        elif [[ "${CONFIG_TAG,,}" == 'sni' ]]; then
-            cert_prompt_key='prompt_sni_cdn'
-        elif [[ "${target_domain}" == 'cdnDown' ]]; then
-            cert_prompt_key='prompt_cdn_down'
-        fi
-        log_config "$(t ".${CUR_FILE}.cert_source.${cert_prompt_key}")" >&2
-        cert_source_reply="$(read_line_or_abort)" || return 1
-        cert_source_reply="${cert_source_reply:-1}"
     done
-    if [[ "${cert_source_reply}" == "2" ]]; then
-        local user_fullchain="${cached_fullchain}"
-        local user_privkey="${cached_privkey}"
-        if [[ -z "${user_fullchain}" || -z "${user_privkey}" || ! -r "${user_fullchain}" || ! -r "${user_privkey}" ]]; then
-            while true; do
-                log_config "$(t ".${CUR_FILE}.cert_source.fullchain")" >&2
-                user_fullchain="$(read_line_or_abort)" || return 1
-                user_fullchain="$(echo "${user_fullchain}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                [[ -z "${user_fullchain}" ]] && continue
-                if [[ ! -r "${user_fullchain}" ]]; then
-                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-                    continue
-                fi
-                break
-            done
-            while true; do
-                log_config "$(t ".${CUR_FILE}.cert_source.privkey")" >&2
-                user_privkey="$(read_line_or_abort)" || return 1
-                user_privkey="$(echo "${user_privkey}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                [[ -z "${user_privkey}" ]] && continue
-                if [[ ! -r "${user_privkey}" ]]; then
-                    log_warn "$(t ".${CUR_FILE}.cert_source.path_invalid")" >&2
-                    continue
-                fi
-                break
-            done
-        fi
-        cached_fullchain="${user_fullchain}"
-        cached_privkey="${user_privkey}"
-        if ! validate_cdn_direct_certificate "${user_fullchain}" "${user_privkey}" "${new_domain}"; then
-            log_error "$(t ".${CUR_FILE}.cert_source.cert_invalid")" >&2
-            return 1
-        fi
-    else
-        cert_reuse_choice="$(prompt_cert_reuse "${new_domain}" "nginx")" || return 1
-        if [[ "${cert_reuse_choice}" == new && -z "$(jq -r '.nginx.ca // ""' <<<"${SCRIPT_CONFIG}")" ]]; then
-            exec_read email || return 1
-        fi
-    fi
 }
 
 # Stage files only. The transaction caller owns rollback on errors and signals.
@@ -8369,6 +8959,7 @@ function handler_reverse_share() {
 # 返回值: 无 (通过调用一系列处理器函数执行完整安装流程)
 # =============================================================================
 function handler_quick_install() {
+    local _XRAY_QUICK_INSTALL=1
     local transition=''
     current_protocol_uses_nginx && transition=from-nginx
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
@@ -8439,7 +9030,7 @@ function main() {
     # Serialize the whole operation through restart/rollback. Read-only
     # commands remain available when a manual routing conflict needs repair.
     case "${option}" in
-    --relay|--routing|--warp|--reset-warp|--reverse|--lan-enable|--lan-disable|--lan-add|--lan-remove|--script-config|--xray-config|--change-port|--change-domain|--change-cdn-down|--cdn-backend|--quick|--install)
+    --relay|--routing|--routing-manage|--warp|--reset-warp|--reverse|--lan-enable|--lan-disable|--lan-add|--lan-remove|--script-config|--xray-config|--change-port|--change-domain|--change-cdn-down|--cdn-backend|--quick|--install)
         runtime_guard_acquire_lock || return 1
         SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
         case "${option}" in
@@ -8518,6 +9109,7 @@ function main() {
         ;;
     --relay) handler_relay "$@" ;;
     --routing) handler_routing "$@" ;; # 处理路由规则
+    --routing-manage) handler_routing_manage ;; # 查看/删除自定义分流规则
     --change-domain)
         local change_tag="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')"
         if [[ "${change_tag,,}" == 'cdn' && "$(get_cdn_backend)" == 'xray' ]]; then

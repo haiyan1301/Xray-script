@@ -48,9 +48,10 @@ declare LANG_PARAM=''
 # =============================================================================
 function menu_language() {
     # 打印中文选项
-    echo -e "${GREEN}1.${NC}中文"
+    echo -e "${GREEN}1.${NC} 中文"
     # 打印英文选项
-    echo -e "${GREEN}2.${NC}English"
+    echo -e "${GREEN}2.${NC} English"
+    echo -e "${RED}0.${NC} 取消 / Cancel"
 }
 
 # =============================================================================
@@ -194,54 +195,89 @@ function menu_cdn_backend() {
     echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.cdn_backend.option0")"
 }
 
+function _cron_status_tag() {
+    local raw_path="$1"
+    local escaped_path="${raw_path}"
+    local current_crontab=''
+
+    if [[ "${escaped_path}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v escaped_path '%q' "${raw_path}"
+    fi
+    if cmd_exists crontab; then
+        current_crontab="$(LC_ALL=C crontab -l 2>/dev/null || true)"
+    fi
+    if [[ -n "${current_crontab}" ]] &&
+        { printf '%s\n' "${current_crontab}" | grep -Fq -- "${raw_path}" ||
+            printf '%s\n' "${current_crontab}" | grep -Fq -- "${escaped_path}"; }; then
+        printf '[%s%s%s]\n' "${GREEN}" "$(t ".${CUR_FILE}.status.enabled")" "${NC}"
+    else
+        printf '[%s%s%s]\n' "${RED}" "$(t ".${CUR_FILE}.status.disabled")" "${NC}"
+    fi
+}
+
+function _config_menu_action_option_key() {
+    case "$1" in
+    reconfigure) echo 'option1' ;;
+    routing) echo 'option2' ;;
+    web_mode) echo 'option3' ;;
+    change_port) echo 'option4' ;;
+    geodata_cron) echo 'option5' ;;
+    language) echo 'option6' ;;
+    reverse) echo 'option7' ;;
+    lan) echo 'option8' ;;
+    esac
+}
+
+function _config_menu_action_info_key() {
+    case "$1" in
+    reconfigure) echo 'info1' ;;
+    routing) echo 'info2' ;;
+    web_mode) echo 'info3' ;;
+    change_port) echo 'info4' ;;
+    geodata_cron) echo 'info5' ;;
+    reverse) echo 'info6' ;;
+    lan) echo 'info7' ;;
+    *) echo '' ;;
+    esac
+}
+
 # =============================================================================
 # 函数名称: menu_config
-# 功能描述: 显示配置管理菜单。
+# 功能描述: 显示配置管理菜单。使用 config_menu_items 单源定义，确保选项编号与
+#           说明区编号始终连续对齐，避免跳号与不支持项暴露。
 # 参数: 无 (直接使用全局变量 I18N)
 # 返回值: 无 (直接打印到标准错误输出 >&2)
 # =============================================================================
 function menu_config() {
-    local config_tag
-    config_tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}")"
-    # 打印配置管理菜单标题
-    echo -e "------------------ $(t ".${CUR_FILE}.config_management.title") ------------------"
-    # 打印选项 1
-    echo -e "${GREEN}1.${NC} $(t ".${CUR_FILE}.config_management.option1")"
-    # 打印选项 2
-    echo -e "${GREEN}2.${NC} $(t ".${CUR_FILE}.config_management.option2")"
-    if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
-        echo -e "${GREEN}3.${NC} $(t ".${CUR_FILE}.config_management.option3")"
-    fi
-    if protocol_reads_public_port "${config_tag}"; then
-        echo -e "${GREEN}4.${NC} $(t ".${CUR_FILE}.config_management.option4")"
-    fi
-    # 打印选项 5
-    echo -e "${GREEN}5.${NC} $(t ".${CUR_FILE}.config_management.option5")"
-    # 打印选项 6
-    echo -e "${GREEN}6.${NC} $(t ".${CUR_FILE}.config_management.option6")"
-    # 打印选项 7
-    echo -e "${GREEN}7.${NC} $(t ".${CUR_FILE}.config_management.option7")"
-    echo -e "${GREEN}8.${NC} $(t ".${CUR_FILE}.config_management.option8")"
+    local config_tag='' has_xdns='0' action='' option_key='' info_key='' label='' idx=1 i=0
+    local -a items=()
 
-    # 打印分隔线
-    echo -e "------------------------------------------------------"
-    # 打印选项 1 的说明信息
-    echo -e "1. $(t ".${CUR_FILE}.config_management.info1")"
-    # 打印选项 2 的说明信息
-    echo -e "2. $(t ".${CUR_FILE}.config_management.info2")"
-    if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
-        echo -e "3. $(t ".${CUR_FILE}.config_management.info3")"
+    config_tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}")"
+    if jq -e '.xray.xdns != null' "${SCRIPT_CONFIG_PATH}" >/dev/null 2>&1; then
+        has_xdns='1'
     fi
-    if protocol_reads_public_port "${config_tag}"; then
-        echo -e "4. $(t ".${CUR_FILE}.config_management.info4")"
-    fi
-    # 打印选项 5 的说明信息
-    echo -e "5. $(t ".${CUR_FILE}.config_management.info5")"
-    # 打印选项 7 的说明信息
-    echo -e "7. $(t ".${CUR_FILE}.config_management.info6")"
-    echo -e "8. $(t ".${CUR_FILE}.config_management.info7")"
-    # 打印分隔线
+
+    echo -e "------------------ $(t ".${CUR_FILE}.config_management.title") ------------------"
+    while IFS= read -r action; do
+        [[ -n "${action}" ]] || continue
+        items+=("${action}")
+        option_key="$(_config_menu_action_option_key "${action}")"
+        label="$(t ".${CUR_FILE}.config_management.${option_key}")"
+        if [[ "${action}" == 'geodata_cron' ]]; then
+            label="${label} $(_cron_status_tag "${PROJECT_ROOT}/tool/geodata.sh")"
+        fi
+        echo -e "${GREEN}${idx}.${NC} ${label}"
+        idx=$((idx + 1))
+    done < <(config_menu_items "${config_tag}" "${has_xdns}")
+
     echo -e "------------------------------------------------------"
+    for ((i = 0; i < ${#items[@]}; i++)); do
+        info_key="$(_config_menu_action_info_key "${items[i]}")"
+        [[ -n "${info_key}" ]] || continue
+        echo -e "$((i + 1)). $(t ".${CUR_FILE}.config_management.${info_key}")"
+    done
+    echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 # =============================================================================
@@ -251,10 +287,13 @@ function menu_config() {
 # 返回值: 无 (直接打印到标准错误输出 >&2)
 # =============================================================================
 function menu_route() {
+    local warp_badge=''
+    warp_badge="[$(warp_status_text)]"
+
     # 打印路由管理菜单标题
     echo -e "------------------ $(t ".${CUR_FILE}.route_management.title") ------------------"
     # 打印选项 1
-    echo -e "${GREEN}1.${NC} $(t ".${CUR_FILE}.route_management.option1")"
+    echo -e "${GREEN}1.${NC} $(t ".${CUR_FILE}.route_management.option1") ${warp_badge}"
     # 打印选项 2
     echo -e "${GREEN}2.${NC} $(t ".${CUR_FILE}.route_management.option2")"
     # 打印选项 3
@@ -267,6 +306,7 @@ function menu_route() {
     echo -e "${GREEN}6.${NC} $(t ".${CUR_FILE}.route_management.option6")"
 
     echo -e "${GREEN}7.${NC} $(t ".${CUR_FILE}.route_management.option7")"
+    echo -e "${GREEN}8.${NC} $(t ".${CUR_FILE}.route_management.option8")"
 
     # 打印分隔线
     echo -e "------------------------------------------------------"
@@ -285,8 +325,10 @@ function menu_route() {
     # 打印选项 6 的说明信息
     echo -e "6. $(t ".${CUR_FILE}.route_management.info8")"
     echo -e "7. $(t ".${CUR_FILE}.route_management.info9")"
+    echo -e "8. $(t ".${CUR_FILE}.route_management.info10")"
     # 打印分隔线
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 # =============================================================================
@@ -296,6 +338,9 @@ function menu_route() {
 # 返回值: 无 (直接打印到标准错误输出 >&2)
 # =============================================================================
 function menu_sni_config() {
+    local nginx_cron_badge=''
+    nginx_cron_badge="$(_cron_status_tag "${PROJECT_ROOT}/service/nginx.sh")"
+
     # 打印 SNI 配置菜单标题
     echo -e "------------------ $(t ".${CUR_FILE}.sni_config.title") ------------------"
     # 打印选项 1
@@ -307,7 +352,7 @@ function menu_sni_config() {
     # 打印选项 4
     echo -e "${GREEN}4.${NC} $(t ".${CUR_FILE}.sni_config.option4")"
     # 打印选项 5
-    echo -e "${GREEN}5.${NC} $(t ".${CUR_FILE}.sni_config.option5")"
+    echo -e "${GREEN}5.${NC} $(t ".${CUR_FILE}.sni_config.option5") ${nginx_cron_badge}"
     # 打印选项 6
     echo -e "${GREEN}6.${NC} $(t ".${CUR_FILE}.sni_config.option6")"
     # 打印选项 7
@@ -321,15 +366,23 @@ function menu_sni_config() {
     echo -e "2. $(t ".${CUR_FILE}.sni_config.info2")"
     # 打印分隔线
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 function menu_cdn_config() {
+    local nginx_cron_badge='' option='' label=''
+    nginx_cron_badge="$(_cron_status_tag "${PROJECT_ROOT}/service/nginx.sh")"
+
     echo -e "------------------ $(t ".${CUR_FILE}.cdn_config.title") ------------------"
-    local option
     for option in 1 2 3 4 5 6 7; do
-        echo -e "${GREEN}${option}.${NC} $(t ".${CUR_FILE}.cdn_config.option${option}")"
+        label="$(t ".${CUR_FILE}.cdn_config.option${option}")"
+        if [[ "${option}" == '5' ]]; then
+            label="${label} ${nginx_cron_badge}"
+        fi
+        echo -e "${GREEN}${option}.${NC} ${label}"
     done
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 function menu_cdn_direct_config() {
@@ -338,6 +391,7 @@ function menu_cdn_direct_config() {
     echo -e "${GREEN}2.${NC} $(t ".${CUR_FILE}.cdn_direct_config.option2")"
     echo -e "${GREEN}3.${NC} $(t ".${CUR_FILE}.cdn_direct_config.option3")"
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 # =============================================================================
@@ -366,6 +420,7 @@ function menu_reverse() {
     echo -e "3. $(t ".${CUR_FILE}.reverse.info3")"
     # 打印分隔线
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 function menu_lan() {
@@ -379,6 +434,7 @@ function menu_lan() {
     echo -e "------------------------------------------------------"
     echo -e "$(t ".${CUR_FILE}.lan.info")"
     echo -e "------------------------------------------------------"
+    echo -e "${RED}0.${NC} $(t ".${CUR_FILE}.back")"
 }
 
 # =============================================================================
@@ -443,46 +499,134 @@ function warp_status_text() {
 # =============================================================================
 function print_status() {
     # 读取脚本配置文件的完整 JSON 内容
-    local SCRIPT_CONFIG=$(jq '.' "${SCRIPT_CONFIG_PATH}")
+    local SCRIPT_CONFIG
+    SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")"
 
-    # 从配置中提取 Xray 版本、配置标签和 WARP 状态
-    local XRAY_VERSION=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')
-    local CONFIG_TAG=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')
-    local WARP_STATUS_TEXT=''
-    local REVERSE_STATUS=$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.reverse // 0) | tonumber? // 0')
-    local LAN_STATUS=$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.enabled // 0) | tonumber? // 0')
+    # 从配置中提取 Xray 版本、配置标签和各子系统状态
+    local XRAY_VERSION CONFIG_TAG WARP_STATUS_TEXT='' RELAY_STATUS_TEXT=''
+    local REVERSE_STATUS LAN_STATUS
+    local xray_state='' config_detail='' cdn_backend='' xray_port='' node_count=''
+    local relay_mode='' relay_active_id='' relay_active_name='' relay_domain_count=''
+    local reverse_port='' lan_port='' lan_sites=''
+
+    XRAY_VERSION="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')"
+    CONFIG_TAG="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')"
+    REVERSE_STATUS="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.reverse // 0) | tonumber? // 0')"
+    LAN_STATUS="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.enabled // 0) | tonumber? // 0')"
 
     # 从 i18n 数据中读取状态描述文本
-    local not_installed=$(t ".${CUR_FILE}.status.not_installed")
-    local not_configured=$(t ".${CUR_FILE}.status.not_configured")
-    local enabled=$(t ".${CUR_FILE}.status.enabled")
-    local disabled=$(t ".${CUR_FILE}.status.disabled")
+    local not_installed not_configured enabled disabled
+    not_installed="$(t ".${CUR_FILE}.status.not_installed")"
+    not_configured="$(t ".${CUR_FILE}.status.not_configured")"
+    enabled="$(t ".${CUR_FILE}.status.enabled")"
+    disabled="$(t ".${CUR_FILE}.status.disabled")"
 
-    # 根据 Xray 版本是否存在，设置显示颜色和文本
-    [[ ${XRAY_VERSION} ]] && XRAY_VERSION="${GREEN}${XRAY_VERSION}${NC}" || XRAY_VERSION="${RED}${not_installed}${NC}"
-    # 根据配置标签是否存在，设置显示颜色和文本
-    [[ ${CONFIG_TAG} ]] && CONFIG_TAG="${GREEN}${CONFIG_TAG}${NC}" || CONFIG_TAG="${RED}${not_configured}${NC}"
+    # Xray 版本 + systemd 实时运行状态
+    if [[ -n "${XRAY_VERSION}" ]]; then
+        if cmd_exists systemctl; then
+            if systemctl is-active --quiet xray 2>/dev/null; then
+                xray_state=" (${GREEN}$(t ".${CUR_FILE}.status.running")${NC})"
+            else
+                xray_state=" (${RED}$(t ".${CUR_FILE}.status.stopped")${NC})"
+            fi
+        fi
+        XRAY_VERSION="${GREEN}${XRAY_VERSION}${NC}${xray_state}"
+    else
+        XRAY_VERSION="${RED}${not_installed}${NC}"
+    fi
+
+    # 配置标签 + 关键模式/端口摘要
+    if [[ -n "${CONFIG_TAG}" ]]; then
+        case "${CONFIG_TAG,,}" in
+        multi)
+            node_count="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.nodes // []) | length')"
+            config_detail=" (${node_count} $(t ".${CUR_FILE}.status.nodes_suffix"))"
+            ;;
+        cdn)
+            cdn_backend="$(normalize_cdn_backend "$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.cdnBackend // ""')")"
+            if [[ "${cdn_backend}" == 'xray' ]]; then
+                config_detail=" (Xray Direct, :443)"
+            else
+                config_detail=" (Nginx)"
+            fi
+            ;;
+        sni)
+            config_detail=" (Nginx, :443)"
+            ;;
+        mkcp)
+            if printf '%s\n' "${SCRIPT_CONFIG}" | jq -e '.xray.xdns != null' >/dev/null 2>&1; then
+                config_detail=" (XDNS, UDP:53)"
+            else
+                xray_port="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.port // ""')"
+                [[ -n "${xray_port}" ]] && config_detail=" (:${xray_port})"
+            fi
+            ;;
+        *)
+            xray_port="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.port // ""')"
+            [[ -n "${xray_port}" ]] && config_detail=" (:${xray_port})"
+            ;;
+        esac
+        CONFIG_TAG="${GREEN}${CONFIG_TAG}${NC}${config_detail}"
+    else
+        CONFIG_TAG="${RED}${not_configured}${NC}"
+    fi
+
     # WARP 状态同时参考 config bit 与容器真实状态（见 warp_status_text），
     # 避免容器已停止/被删除时状态栏仍显示「已启用」。
     WARP_STATUS_TEXT="$(warp_status_text)"
-    # 根据反向代理状态，设置显示颜色和文本
-    [[ ${REVERSE_STATUS} -eq 1 ]] && REVERSE_STATUS="${GREEN}${enabled}${NC}" || REVERSE_STATUS="${RED}${disabled}${NC}"
-    [[ ${LAN_STATUS} -eq 1 ]] && LAN_STATUS="${GREEN}${enabled}${NC}" || LAN_STATUS="${RED}${disabled}${NC}"
+
+    # 出站中转状态
+    relay_mode="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.relay.mode // "off"')"
+    relay_active_id="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.relay.active // ""')"
+    relay_active_name="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r --arg id "${relay_active_id}" '
+        (.xray.relay.nodes // []) | map(select(.id == $id)) | .[0].name // "" |
+        gsub("[\u0000-\u001f\u007f]"; "?")
+    ')"
+    case "${relay_mode}" in
+    all)
+        RELAY_STATUS_TEXT="${GREEN}$(t ".${CUR_FILE}.status.relay_all")${NC}${relay_active_name:+ (${relay_active_name})}"
+        ;;
+    domains)
+        relay_domain_count="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.relay.domains // []) | length')"
+        RELAY_STATUS_TEXT="${GREEN}$(t ".${CUR_FILE}.status.relay_domains")${NC} (${relay_domain_count}${relay_active_name:+, ${relay_active_name}})"
+        ;;
+    *)
+        RELAY_STATUS_TEXT="${RED}${disabled}${NC}"
+        ;;
+    esac
+
+    # 反向代理状态
+    if [[ "${REVERSE_STATUS}" -eq 1 ]]; then
+        reverse_port="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.reversePort // ""')"
+        REVERSE_STATUS="${GREEN}${enabled}${NC}${reverse_port:+ (:${reverse_port})}"
+    else
+        REVERSE_STATUS="${RED}${disabled}${NC}"
+    fi
+
+    # 异地组网状态
+    if [[ "${LAN_STATUS}" -eq 1 ]]; then
+        lan_port="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port // ""')"
+        lan_sites="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')"
+        LAN_STATUS="${GREEN}${enabled}${NC} (${lan_port:+:${lan_port}, }${lan_sites} $(t ".${CUR_FILE}.status.sites_suffix"))"
+    else
+        LAN_STATUS="${RED}${disabled}${NC}"
+    fi
 
     # 打印状态信息
     echo -e "------------------------------------------------------"
-    echo -e "Xray          : ${XRAY_VERSION}"
-    echo -e "CONFIG        : ${CONFIG_TAG}"
-    echo -e "WARP Proxy    : ${WARP_STATUS_TEXT}"
-    echo -e "Reverse Proxy : ${REVERSE_STATUS}"
-    echo -e "Virtual LAN   : ${LAN_STATUS}"
+    echo -e "Xray           : ${XRAY_VERSION}"
+    echo -e "CONFIG         : ${CONFIG_TAG}"
+    echo -e "WARP Proxy     : ${WARP_STATUS_TEXT}"
+    echo -e "Outbound Relay : ${RELAY_STATUS_TEXT}"
+    echo -e "Reverse Proxy  : ${REVERSE_STATUS}"
+    echo -e "Virtual LAN    : ${LAN_STATUS}"
     echo -e "------------------------------------------------------"
     echo
 }
 
 # =============================================================================
 # 函数名称: menu_option_max
-# 功能描述: 返回各菜单允许的最大选项编号（0 = 取消，不计入）。get_choose 用它做
+# 功能描述: 返回各菜单允许的最大选项编号（0 = 取消/返回，不计入）。get_choose 用它做
 #           范围校验：Bash 的退出状态只有 0～255，超范围数字直接 return 会回绕成
 #           另一个合法选项（例如主菜单输入 259 会回绕成 3 = 卸载）。
 # 参数:
@@ -497,8 +641,17 @@ function menu_option_max() {
     --config) echo 10 ;;
     --web) echo 3 ;;
     --cdn-backend) echo 2 ;;
-    --management) echo 8 ;;
-    --route) echo 7 ;;
+    --management)
+        local config_tag='' has_xdns='0'
+        if [[ -r "${SCRIPT_CONFIG_PATH}" ]]; then
+            config_tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || true)"
+            if jq -e '.xray.xdns != null' "${SCRIPT_CONFIG_PATH}" >/dev/null 2>&1; then
+                has_xdns='1'
+            fi
+        fi
+        config_menu_items "${config_tag}" "${has_xdns}" | wc -l | tr -d '[:space:]'
+        ;;
+    --route) echo 8 ;;
     --sni) echo 7 ;;
     --cdn-config) echo 7 ;;
     --cdn-direct-config) echo 3 ;;
@@ -525,7 +678,7 @@ function get_choose() {
     while true; do
         # 根据参数决定提示信息
         if [[ "$i18n" == '--language' ]]; then
-            printf "请选择你的语言(默认: 中文): " >&2
+            printf "请选择你的语言 / Select language (默认/default: 1, 0=取消/Cancel): " >&2
         else
             # 从 i18n 数据中读取通用提示信息
             printf '%b[%s] %b %s: ' "${YELLOW}" "$(t '.title.tip')" "${NC}" "$(t ".${CUR_FILE}.choose")" >&2
@@ -543,18 +696,28 @@ function get_choose() {
             return 255
         fi
 
-        # 空输入仅采用当前菜单标注的默认项；显式输入 0 始终表示取消。
+        # 去除首尾空白，避免用户多输入一个空格被误判为非法选项
+        choose="${choose#"${choose%%[![:space:]]*}"}"
+        choose="${choose%"${choose##*[![:space:]]}"}"
+
+        # 空输入仅采用当前菜单标注的默认项；显式输入 0 始终表示取消/返回。
         if [[ -z "${choose}" ]]; then
             case "${i18n}" in
-            --config | --web | --cdn-backend) return 1 ;;
+            --language | --config | --web | --cdn-backend) return 1 ;;
             --xray) return 2 ;;
             *) return 0 ;;
             esac
         fi
 
-        # 非纯数字按取消处理（保持既有语义）
+        # 非纯数字提示重输，不再静默按 0 退出或误选默认项
         if [[ ! "${choose}" =~ ^[0-9]+$ ]]; then
-            return 0
+            printf "\n" >&2
+            if [[ "$i18n" == '--language' ]]; then
+                printf "Invalid choice. Enter 1, 2, or 0.\n" >&2
+            else
+                printf "%s\n" "$(t ".${CUR_FILE}.invalid_choice")" >&2
+            fi
+            continue
         fi
         # 移除前导零 (例如 01 -> 1)；"0"/"00" 归一化为 0
         choose="${choose#"${choose%%[!0]*}"}"
@@ -570,7 +733,7 @@ function get_choose() {
         # 超出该菜单的选项范围：提示后重新提问，不把无效值交给调用方。
         printf "\n" >&2
         if [[ "$i18n" == '--language' ]]; then
-            printf "Invalid choice. Enter 1 or 2.\n" >&2
+            printf "Invalid choice. Enter 1, 2, or 0.\n" >&2
         else
             printf "%s\n" "$(t ".${CUR_FILE}.invalid_choice")" >&2
         fi

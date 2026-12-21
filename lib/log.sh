@@ -34,6 +34,7 @@ function log_fail() { printf "${RED:-}[%s]${NC:-} %s\n" "$(t '.title.fail')" "$*
 function log_test() { printf "${YELLOW:-}[%s]${NC:-} %s\n" "$(t '.title.test')" "$*" >&2; }
 function log_tip() { printf "${YELLOW:-}[%s]${NC:-} %s\n" "$(t '.title.tip')" "$*" >&2; }
 function log_config() { printf "${GREEN:-}[%s]${NC:-} %s\n" "$(t '.title.config')" "$*" >&2; }
+function log_config_prompt() { printf '%b[%s]%b %s' "${GREEN:-}" "$(t '.title.config')" "${NC:-}" "$*" >&2; }
 
 # =============================================================================
 # 兼容层: 历史函数名 -> 统一实现，调用点无需改动。

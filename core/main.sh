@@ -20,8 +20,8 @@
 # set -Eeuxo pipefail
 
 # --- 环境与常量设置 ---
-readonly CUR_DIR="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
-readonly CUR_FILE="$(basename "$0" | sed 's/\..*//')"
+readonly CUR_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly CUR_FILE="$(basename "${BASH_SOURCE[0]}" | sed 's/\..*//')"
 readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 
 # 引入公共库
@@ -109,6 +109,42 @@ function choose_cdn_backend() {
     2) echo 'xray' ;;
     *) return 1 ;;
     esac
+}
+
+function choose_nginx_install_mode() {
+    local install_mode_reply=''
+    while true; do
+        log_config "$(t '.handler.nginx.install_mode_prompt')" >&2
+        echo -e "  ${GREEN}1)${NC} $(t '.handler.nginx.install_mode_prebuilt')" >&2
+        echo -e "  ${GREEN}2)${NC} $(t '.handler.nginx.install_mode_compile')" >&2
+        echo -e "  ${RED}0)${NC} $(t '.handler.nginx.install_mode_cancel')" >&2
+        log_config_prompt "$(t '.menu.choose') [1]: "
+        install_mode_reply="$(read_line_or_abort)" || return 1
+        install_mode_reply="${install_mode_reply#"${install_mode_reply%%[![:space:]]*}"}"
+        install_mode_reply="${install_mode_reply%"${install_mode_reply##*[![:space:]]}"}"
+        install_mode_reply="${install_mode_reply:-1}"
+        case "${install_mode_reply}" in
+        0) return 1 ;;
+        1 | 2)
+            printf '%s\n' "${install_mode_reply}"
+            return 0
+            ;;
+        *) log_tip "$(t '.handler.nginx.install_mode_invalid')" >&2 ;;
+        esac
+    done
+}
+
+function pause_for_menu() {
+    [[ -t 0 ]] || return 0
+    printf '\n%b[%s]%b %s' "${YELLOW}" "$(t '.title.tip')" "${NC}" "$(t '.menu.press_enter')" >&2
+    local _unused=''
+    IFS= read -r _unused || true
+}
+
+function xray_is_installed() {
+    local version=''
+    version="$(jq -r '.xray.version // ""' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || true)"
+    [[ -n "${version}" ]]
 }
 
 function restore_protocol_snapshot() {
@@ -692,6 +728,28 @@ function install_protocol() (
     # 供本事务拉起的子 handler.sh 复用已持有的操作锁，同时阻塞其它并发操作进程。
     export _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="${install_lock_fd}"
 
+    # 前置收集所有架构级交互决策（CDN 回源后端 / 伪装站点 / Nginx 安装方式），
+    # 避免写盘或安装内核后中途取消触发回滚，也让 --script-config 可在填参阶段即做路径校验并展示完整摘要。
+    local cdn_backend='' web='' nginx_install_mode=''
+    if [[ "${config_tag,,}" == 'cdn' ]]; then
+        if ! cdn_backend="$(choose_cdn_backend)"; then
+            return 1
+        fi
+    fi
+    if protocol_uses_nginx "${config_tag}" "${cdn_backend}"; then
+        if ! web="$(choose_web_backend)"; then
+            return 1
+        fi
+        if [[ ! -x /usr/sbin/nginx ]] || ! nginx_candidate_version /usr/sbin/nginx >/dev/null 2>&1; then
+            if ! nginx_install_mode="$(choose_nginx_install_mode)"; then
+                return 1
+            fi
+        fi
+    fi
+    export XRAY_PREFILLED_CDN_BACKEND="${cdn_backend}"
+    export XRAY_PREFILLED_WEB_BACKEND="${web}"
+    export XRAY_PREFILLED_NGINX_MODE="${nginx_install_mode}"
+
     # 版本切换先独立提交，再以新内核状态建立协议事务快照。
     if [[ -n "${xray_version}" ]] &&
         ! exec_handler '--install' "${xray_version}" 'y' 'y'; then
@@ -758,13 +816,6 @@ function install_protocol() (
     fi
     collecting_config=0
 
-    local cdn_backend=''
-    if [[ "${config_tag,,}" == 'cdn' ]]; then
-        if ! cdn_backend="$(choose_cdn_backend)"; then
-            return 1
-        fi
-    fi
-
     if ! nginx_artifact_journal="$(
         create_nginx_artifact_journal \
             "${script_snapshot}" "${SCRIPT_CONFIG_PATH}"
@@ -781,11 +832,7 @@ function install_protocol() (
         fi
     fi
 
-    local web=''
     if protocol_uses_nginx "${config_tag}" "${cdn_backend}"; then
-        if ! web="$(choose_web_backend)"; then
-            return 1
-        fi
         if ! exec_handler '--nginx-install'; then
             return 1
         fi
@@ -863,7 +910,8 @@ function choose_xray_protocol() {
 function processes_xray_config() {
     local XTLS_CONFIG
     XTLS_CONFIG="$(choose_xray_protocol)" || return 0
-    install_protocol "${XTLS_CONFIG}"
+    install_protocol "${XTLS_CONFIG}" || true
+    pause_for_menu
 }
 
 # =============================================================================
@@ -880,7 +928,8 @@ function processes_xray() {
     local version
     version="$(choose_xray_version)" || return 1
     [[ -n "${version}" ]] || return 0
-    exec_handler '--install' "${version}" 'y' # 安装指定版本的 Xray
+    exec_handler '--install' "${version}" 'y' || true # 安装指定版本的 Xray
+    pause_for_menu
 }
 
 # =============================================================================
@@ -894,48 +943,58 @@ function processes_full_installation() {
     local version resolved_version XTLS_CONFIG
     version="$(choose_xray_version)" || return 1
     [[ -n "${version}" ]] || return 0
-    resolved_version="$(exec_handler '--resolve-version' "${version}")" || return 1
-    [[ -n "${resolved_version}" ]] || return 1
+    resolved_version="$(exec_handler '--resolve-version' "${version}")" || {
+        pause_for_menu
+        return 1
+    }
+    [[ -n "${resolved_version}" ]] || {
+        pause_for_menu
+        return 1
+    }
     XTLS_CONFIG="$(choose_xray_protocol)" || return 0
 
     # install_protocol 会在建快照前提交已解析的内核版本。
-    install_protocol "${XTLS_CONFIG}" "${resolved_version}"
+    install_protocol "${XTLS_CONFIG}" "${resolved_version}" || true
+    pause_for_menu
 }
 
 # =============================================================================
 # 函数名称: processes_routing
 # 功能描述: 处理路由规则配置相关的流程。
 #           1. 显示路由规则菜单。
-#           2. 根据用户选择执行不同的路由配置操作 (WARP, Block IP/Domain, WARP IP/Domain)。
+#           2. 根据用户选择执行不同的路由配置操作 (WARP, Block/WARP IP/Domain, 中转, 规则管理)。
 # 参数: 无
-# 返回值: 无 (通过调用其他函数和脚本执行操作)
+# 返回值: 0 返回上级，255 表示 EOF/超时中止
 # =============================================================================
 
 function processes_routing() {
-    # 显示路由规则菜单
-    exec_menu '--route'
-    # 获取菜单选择的退出码 (代表用户选择)
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    # 根据用户选择执行不同的路由配置操作
-    case ${choose} in
-    1) exec_handler '--warp' ;;                               # 选择 1：配置 WARP
-    2) exec_handler '--reset-warp' ;;                         # 选择 2：重置 WARP
-    3) exec_handler '--routing' 'block' 'ip' ;;               # 选择 3：配置阻止 IP 规则
-    4) exec_handler '--routing' 'block' 'domain' ;;           # 选择 4：配置阻止 Domain 规则
-    5) exec_handler '--routing' 'warp' 'ip' ;;                # 选择 5：配置 WARP IP 规则
-    6) exec_handler '--routing' 'warp' 'domain' ;;            # 选择 6：配置 WARP Domain 规则
-    7) exec_handler '--relay' ;;
-    *) exit 0 ;;                                              # 其他情况：退出脚本
-    esac
+    local choose=0
+    while true; do
+        # 显示路由规则菜单
+        choose=0
+        exec_menu '--route' || choose=$?
+        [[ "${choose}" -ge 126 ]] && return 255
+        # 根据用户选择执行不同的路由配置操作
+        case ${choose} in
+        0) return 0 ;;
+        1) exec_handler '--warp' || true; pause_for_menu ;;
+        2) exec_handler '--reset-warp' || true; pause_for_menu ;;
+        3) exec_handler '--routing' 'block' 'ip' || true; pause_for_menu ;;
+        4) exec_handler '--routing' 'block' 'domain' || true; pause_for_menu ;;
+        5) exec_handler '--routing' 'warp' 'ip' || true; pause_for_menu ;;
+        6) exec_handler '--routing' 'warp' 'domain' || true; pause_for_menu ;;
+        7) exec_handler '--relay' || true ;;
+        8) exec_handler '--routing-manage' || true ;;
+        *) return 0 ;;
+        esac
+    done
 }
 
 # =============================================================================
 # 函数名称: processes_web_mode_config
 # 功能描述: 根据当前模式显示互不混用的 CDN 或 SNI 站点管理菜单。
 # 参数: 无
-# 返回值: 无 (通过调用其他函数和脚本执行操作)
+# 返回值: 0 返回上级，255 表示 EOF/超时中止
 # 退出码: 当前配置不是 CDN/SNI 时提示 .main.not_support 并返回 1
 # =============================================================================
 
@@ -946,83 +1005,85 @@ function change_web_backend() {
 }
 
 function processes_web_mode_config() {
-    # 从配置文件中读取当前 Xray 的 tag
-    local tag="$(jq -r '.xray.tag' "${SCRIPT_CONFIG_PATH}")"
-    local cdn_backend
-    cdn_backend="$(normalize_cdn_backend "$(jq -r '.xray.cdnBackend // ""' "${SCRIPT_CONFIG_PATH}")")"
-    case "${tag,,}" in
-    sni) exec_menu '--sni' ;;
-    cdn)
-        if [[ "${cdn_backend}" == 'xray' ]]; then
-            exec_menu '--cdn-direct-config'
+    local tag='' cdn_backend='' choose=0
+    while true; do
+        # 每轮重新读取配置：例如在低资源 CDN 菜单切换回 Nginx 后可立即刷新对应菜单。
+        tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}")"
+        cdn_backend="$(normalize_cdn_backend "$(jq -r '.xray.cdnBackend // ""' "${SCRIPT_CONFIG_PATH}")")"
+        choose=0
+        case "${tag,,}" in
+        sni) exec_menu '--sni' || choose=$? ;;
+        cdn)
+            if [[ "${cdn_backend}" == 'xray' ]]; then
+                exec_menu '--cdn-direct-config' || choose=$?
+            else
+                exec_menu '--cdn-config' || choose=$?
+            fi
+            ;;
+        *)
+            log_tip "$(t ".${CUR_FILE}.not_support")" >&2
+            return 1
+            ;;
+        esac
+        [[ "${choose}" -eq 0 ]] && return 0
+        [[ "${choose}" -ge 126 ]] && return 255
+
+        if [[ "${tag,,}" == 'sni' ]]; then
+            case ${choose} in
+            1) exec_handler '--change-domain' 'domain' || true; pause_for_menu ;;
+            2) exec_handler '--change-domain' 'cdn' || true; pause_for_menu ;;
+            3) exec_handler '--renew-certificate' || true; pause_for_menu ;;
+            4) exec_handler '--nginx-update' || true; pause_for_menu ;;
+            5) exec_handler '--nginx-cron' || true; pause_for_menu ;;
+            6) change_web_backend || true; pause_for_menu ;;
+            7) exec_handler '--v3-reset' || true; pause_for_menu ;;
+            *) return 0 ;;
+            esac
+        elif [[ "${cdn_backend}" == 'nginx' ]]; then
+            case ${choose} in
+            1) exec_handler '--change-domain' 'cdn' || true; pause_for_menu ;;
+            2) exec_handler '--change-cdn-down' || true; pause_for_menu ;;
+            3) exec_handler '--renew-certificate' || true; pause_for_menu ;;
+            4) exec_handler '--nginx-update' || true; pause_for_menu ;;
+            5) exec_handler '--nginx-cron' || true; pause_for_menu ;;
+            6) change_web_backend || true; pause_for_menu ;;
+            7) exec_handler '--v3-reset' || true; pause_for_menu ;;
+            *) return 0 ;;
+            esac
         else
-            exec_menu '--cdn-config'
+            case ${choose} in
+            1) install_protocol 'CDN' || true; pause_for_menu ;;
+            2) exec_handler '--change-cdn-down' || true; pause_for_menu ;;
+            3) exec_handler '--renew-certificate' || true; pause_for_menu ;;
+            *) return 0 ;;
+            esac
         fi
-        ;;
-    *)
-        log_tip "$(t ".${CUR_FILE}.not_support")" >&2
-        return 1
-        ;;
-    esac
-    # 获取菜单选择的退出码 (代表用户选择)
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    if [[ "${tag,,}" == 'sni' ]]; then
-        case ${choose} in
-        1) exec_handler '--change-domain' 'domain' ;;
-        2) exec_handler '--change-domain' 'cdn' ;;
-        3) exec_handler '--renew-certificate' ;;
-        4) exec_handler '--nginx-update' ;;
-        5) exec_handler '--nginx-cron' ;;
-        6) change_web_backend ;;
-        7) exec_handler '--v3-reset' ;;
-        *) exit 0 ;;
-        esac
-    elif [[ "${cdn_backend}" == 'nginx' ]]; then
-        case ${choose} in
-        1) exec_handler '--change-domain' 'cdn' ;;
-        2) exec_handler '--change-cdn-down' ;;
-        3) exec_handler '--renew-certificate' ;;
-        4) exec_handler '--nginx-update' ;;
-        5) exec_handler '--nginx-cron' ;;
-        6) change_web_backend ;;
-        7) exec_handler '--v3-reset' ;;
-        *) exit 0 ;;
-        esac
-    else
-        case ${choose} in
-        1) install_protocol 'CDN' ;;
-        2) exec_handler '--change-cdn-down' ;;
-        3) exec_handler '--renew-certificate' ;;
-        *) exit 0 ;;
-        esac
-    fi
+    done
 }
 
 # =============================================================================
 # 函数名称: processes_language
 # 功能描述: 处理语言设置相关的流程。
 #           1. 显示语言设置菜单。
-#           2. 根据用户选择设置不同的语言（zh: 中文，en: 英语）。
+#           2. 根据用户选择设置不同的语言（zh: 中文，en: 英语，0: 取消）。
 # 参数: 无
-# 返回值: 无 (通过调用其他函数和脚本执行操作)
+# 返回值: 0 返回上级循环（自动以新语言重绘），255 表示 EOF/超时中止
 # =============================================================================
 
 function processes_language() {
+    local choose=0
     # 显示语言设置菜单
-    exec_menu '--language'
-    # 获取菜单选择的退出码 (代表用户选择)
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
+    exec_menu '--language' || choose=$?
+    [[ "${choose}" -ge 126 ]] && {
+        log_tip "$(t '.menu.aborted')" >&2
+        return 255
+    }
     # 根据用户选择设置不同的语言
     case ${choose} in
-    2) LANG_PARAM="en" ;;   # 选择英文
-    0 | 1) LANG_PARAM="zh" ;; # 选择中文（0 = 直接回车取默认项）
+    0) return 0 ;;           # 取消，不修改配置
+    1) LANG_PARAM="zh" ;;    # 选择中文
+    2) LANG_PARAM="en" ;;    # 选择英文
     *)
-        # 255 = menu.sh 在 EOF / 超时下没拿到输入（见 get_choose）。不能当成「选了默认
-        # 中文」：那样非交互调用会静默改写配置。保持原语言并退回配置菜单。
         log_tip "$(t '.menu.aborted')" >&2
         return 0
         ;;
@@ -1031,93 +1092,107 @@ function processes_language() {
     backup_config "${SCRIPT_CONFIG_PATH}" || return 1
     SCRIPT_CONFIG="$(jq --arg language "${LANG_PARAM}" '.language = $language' "${SCRIPT_CONFIG_PATH}")" || return 1
     write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
-    # load_i18n 每次都从 config.json 读语言，就地重新加载即可，无需重启脚本进程；
-    # 随后重绘调用方（配置管理）菜单，用户不会被弹回主菜单。
+    # load_i18n 每次都从 config.json 读语言，就地重新加载后返回上层循环重绘即可，避免递归调用。
     load_i18n
-    processes_config
 }
-
-# =============================================================================
-# 函数名称: processes_config
-# 功能描述: 处理主配置管理相关的流程。
-#           1. 显示主配置管理菜单。
-#           2. 根据用户选择进入不同的子流程 (Xray 配置, 路由规则, SNI 配置, GeoData Cron)。
-# 参数: 无
-# 返回值: 无 (通过调用其他函数和脚本执行操作)
-# =============================================================================
 
 # =============================================================================
 # 函数名称: processes_reverse
 # 功能描述: 处理反向代理配置流程。
 # 参数: 无
-# 返回值: 无
+# 返回值: 0 返回上级，255 表示 EOF/超时中止
 # =============================================================================
 function processes_reverse() {
-    exec_menu '--reverse'
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    case ${choose} in
-    1) exec_handler '--reverse' 'enable' ;;
-    2) exec_handler '--reverse' 'disable' ;;
-    3)
-        exec_handler '--reverse-share'
-        ;;
-    *) exit 0 ;;
-    esac
+    local choose=0
+    while true; do
+        choose=0
+        exec_menu '--reverse' || choose=$?
+        [[ "${choose}" -ge 126 ]] && return 255
+        case ${choose} in
+        0) return 0 ;;
+        1) exec_handler '--reverse' 'enable' || true; pause_for_menu ;;
+        2) exec_handler '--reverse' 'disable' || true; pause_for_menu ;;
+        3) exec_handler '--reverse-share' || true; pause_for_menu ;;
+        *) return 0 ;;
+        esac
+    done
 }
 
 function processes_lan() {
-    exec_menu '--lan'
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    case ${choose} in
-    1) exec_handler '--lan-enable' ;;
-    2) exec_handler '--lan-add' ;;
-    3) exec_handler '--lan-remove' ;;
-    4) exec_handler '--lan-list' ;;
-    5) exec_handler '--lan-export' ;;
-    6) exec_handler '--lan-disable' ;;
-    *) exit 0 ;;
-    esac
+    local choose=0
+    while true; do
+        choose=0
+        exec_menu '--lan' || choose=$?
+        [[ "${choose}" -ge 126 ]] && return 255
+        case ${choose} in
+        0) return 0 ;;
+        1) exec_handler '--lan-enable' || true; pause_for_menu ;;
+        2) exec_handler '--lan-add' || true; pause_for_menu ;;
+        3) exec_handler '--lan-remove' || true; pause_for_menu ;;
+        4) exec_handler '--lan-list' || true; pause_for_menu ;;
+        5) exec_handler '--lan-export' || true; pause_for_menu ;;
+        6) exec_handler '--lan-disable' || true; pause_for_menu ;;
+        *) return 0 ;;
+        esac
+    done
 }
 
+# =============================================================================
+# 函数名称: processes_config
+# 功能描述: 处理主配置管理相关的流程，与 menu_config 共享 config_menu_items
+#           单源顺序，确保菜单编号与功能分发严格一致。
+# 参数: 无
+# 返回值: 0 返回主菜单，255 表示 EOF/超时中止
+# =============================================================================
 function processes_config() {
-    # 显示主配置管理菜单
-    exec_menu '--management'
-    # 获取菜单选择的退出码 (代表用户选择)
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    local config_tag
-    config_tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}")"
-    # 根据用户选择进入不同的子流程
-    case ${choose} in
-    1) processes_xray_config ;;         # 选择 1：进入 Xray 配置流程
-    2) processes_routing ;;             # 选择 2：进入路由规则配置流程
-    3)
-        if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
-            processes_web_mode_config
-        else
-            log_tip "$(t ".${CUR_FILE}.not_support")" >&2
-            return 1
+    local choose=0 config_tag='' has_xdns='0' action='' sub_status=0
+    local -a menu_actions=()
+
+    while true; do
+        choose=0
+        exec_menu '--management' || choose=$?
+        [[ "${choose}" -eq 0 ]] && return 0
+        [[ "${choose}" -ge 126 ]] && return 255
+
+        config_tag="$(jq -r '.xray.tag // ""' "${SCRIPT_CONFIG_PATH}")"
+        has_xdns='0'
+        if jq -e '.xray.xdns != null' "${SCRIPT_CONFIG_PATH}" >/dev/null 2>&1; then
+            has_xdns='1'
         fi
-        ;;
-    4)
-        if protocol_reads_public_port "${config_tag}"; then
-            exec_handler '--change-port'
-        else
-            log_tip "$(t '.handler.port.fixed')" >&2
-            return 1
+        mapfile -t menu_actions < <(config_menu_items "${config_tag}" "${has_xdns}")
+        if [[ "${choose}" -lt 1 || "${choose}" -gt "${#menu_actions[@]}" ]]; then
+            log_tip "$(t '.menu.invalid_choice')" >&2
+            continue
         fi
-        ;;
-    5) exec_handler '--geodata-cron' ;; # 选择 5：配置 GeoData Cron 任务
-    6) processes_language ;;            # 选择 6：设置语言
-    7) processes_reverse ;;             # 选择 7：配置反向代理
-    8) processes_lan ;;                 # 选择 8：配置异地组网
-    *) exit 0 ;;                        # 其他情况：退出脚本
-    esac
+        action="${menu_actions[choose - 1]}"
+        sub_status=0
+        case "${action}" in
+        reconfigure) processes_xray_config ;;
+        routing)
+            processes_routing || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && return 255
+            ;;
+        web_mode)
+            processes_web_mode_config || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && return 255
+            ;;
+        change_port) exec_handler '--change-port' || true; pause_for_menu ;;
+        geodata_cron) exec_handler '--geodata-cron' || true; pause_for_menu ;;
+        language)
+            processes_language || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && return 255
+            ;;
+        reverse)
+            processes_reverse || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && return 255
+            ;;
+        lan)
+            processes_lan || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && return 255
+            ;;
+        *) return 0 ;;
+        esac
+    done
 }
 
 # =============================================================================
@@ -1130,30 +1205,46 @@ function processes_config() {
 # =============================================================================
 
 function processes_index() {
+    local choose=0 sub_status=0
     # 主菜单是纯交互流程：stdin 不是终端时拿不到真实选择，直接拒绝而不是执行默认项。
     if [[ ! -t 0 ]]; then
         log_error "$(t ".${CUR_FILE}.tty_required")" >&2
         exit 1
     fi
-    # Banner、状态与主菜单由 menu.sh 一次渲染，避免三次 fork。
-    exec_menu '--index'
-    # 获取菜单选择的退出码 (代表用户选择)
-    # 必须捕获上一条命令的退出码，拆成两条语句会被 local 重置为 0
-    # shellcheck disable=SC2155
-    local choose=$?
-    # 根据用户选择执行不同的主操作
-    case ${choose} in
-    1) processes_full_installation ;; # 选择 1：选择版本、协议并执行完整安装
-    2) processes_xray ;;              # 选择 2：进入 Xray 安装流程
-    3) exec_handler '--purge' ;;      # 选择 3：卸载
-    4) exec_handler '--start' ;;      # 选择 4：启动服务
-    5) exec_handler '--stop' ;;       # 选择 5：停止服务
-    6) exec_handler '--restart' ;;    # 选择 6：重启服务
-    7) exec_handler '--share' ;;      # 选择 7：显示分享链接
-    8) exec_handler '--traffic' ;;    # 选择 8：显示流量统计
-    9) processes_config ;;            # 选择 9：进入配置管理流程
-    *) exit 0 ;;                      # 其他情况：退出脚本
-    esac
+    while true; do
+        # Banner、状态与主菜单由 menu.sh 一次渲染，避免三次 fork。
+        choose=0
+        exec_menu '--index' || choose=$?
+        [[ "${choose}" -ge 126 ]] && exit 0
+        # 根据用户选择执行不同的主操作
+        case ${choose} in
+        0) exit 0 ;;
+        1) processes_full_installation || true ;; # 选择 1：选择版本、协议并执行完整安装
+        2) processes_xray || true ;;              # 选择 2：进入 Xray 安装流程
+        3) exec_handler '--purge' || true; pause_for_menu ;;
+        4 | 5 | 6 | 7 | 8)
+            if ! xray_is_installed; then
+                log_tip "$(t ".${CUR_FILE}.xray_not_installed")" >&2
+                pause_for_menu
+                continue
+            fi
+            case ${choose} in
+            4) exec_handler '--start' || true ;;
+            5) exec_handler '--stop' || true ;;
+            6) exec_handler '--restart' || true ;;
+            7) exec_handler '--share' || true ;;
+            8) exec_handler '--traffic' || true ;;
+            esac
+            pause_for_menu
+            ;;
+        9)
+            sub_status=0
+            processes_config || sub_status=$?
+            [[ "${sub_status}" -eq 255 ]] && exit 0
+            ;;
+        *) exit 0 ;;
+        esac
+    done
 }
 
 # =============================================================================

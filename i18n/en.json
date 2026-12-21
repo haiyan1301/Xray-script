@@ -27,7 +27,8 @@
     "install_busy": "Another protocol installation or reconfiguration is already running",
     "post_install_cleanup_fail": "Installation succeeded, but a recovery journal could not be cleaned up and was retained at:",
     "share_after_install_fail": "Installation succeeded, but share-link generation failed; retry from the Share menu",
-    "tty_required": "Not an interactive terminal; the main menu cannot read a selection. Run it from an interactive terminal."
+    "tty_required": "Not an interactive terminal; the main menu cannot read a selection. Run it from an interactive terminal.",
+    "xray_not_installed": "Xray is not installed yet. Run '1. Install / Reinstall Node' or '2. Update Xray Core Only' first"
   },
   "menu": {
     "choose": "Please choose an option",
@@ -40,7 +41,13 @@
       "enabled": "Enabled",
       "disabled": "Disabled",
       "warp_abnormal": "Enabled (container unhealthy)",
-      "warp_orphan": "Disabled (orphan container detected)"
+      "warp_orphan": "Disabled (orphan container detected)",
+      "running": "Running",
+      "stopped": "Stopped",
+      "relay_all": "All traffic",
+      "relay_domains": "Domains",
+      "nodes_suffix": "nodes",
+      "sites_suffix": "sites"
     },
     "index": {
       "description": "Xray Management Script",
@@ -57,13 +64,6 @@
       "option8": "Traffic Statistics",
       "option9": "Manage Configuration",
       "option0": "Exit"
-    },
-    "full_installation": {
-      "title": "Installation Flow",
-      "option1": "One-click Install",
-      "option2": "Custom Configuration",
-      "info1": "Stable version, Vision+Reality, block bt, cn, ads, enable geodata auto-update",
-      "info2": "Custom version, custom config"
     },
     "xray_version": {
       "title": "Select Xray Core Version",
@@ -94,19 +94,7 @@
       "option0": "Cancel",
       "note_hy2": "Note: HY2 uses UDP and requires a domain, IP, or custom TLS certificate.",
       "note_web": "Note: SNI uses Nginx; CDN can use Nginx or the low-resource direct Xray TLS backend.",
-      "note_multi": "Note: Multi-node mode does not include CDN or SNI.",
-      "info1": "mKCP sacrifices bandwidth to reduce latency.",
-      "info2": "XTLS(Vision) solves TLS in TLS issue",
-      "info3": "XHTTP supports all scenarios",
-      "info3_1": "XHTTP has multiplexing by default, lower latency than Vision",
-      "info3_2": "v2rayN&G clients have global mux.cool settings, disable before using XHTTP",
-      "info4": "Replace VLESS with Trojan",
-      "info5": "Use VLESS+Vision+REALITY fallback to VLESS+XHTTP on port 443",
-      "info6": "SNI-based split through Nginx on port 443, supports CDN and direct connection",
-      "info7": "CDN only (XHTTP over TLS), no REALITY direct link",
-      "info8": "Hysteria2 based on QUIC(UDP), high performance low latency, requires TLS certificate (domain/IP)",
-      "info9": "Shadowsocks 2022 is the classic next-gen Shadowsocks protocol, highly secure, using a Pre-Shared Key (PSK)",
-      "info10": "Generate multiple nodes in one run, with per-node protocol, port, and related settings"
+      "note_multi": "Note: Multi-node mode does not include CDN or SNI."
     },
     "web_config": {
       "title": "Select Camouflage Site Content (CDN/SNI only)",
@@ -161,7 +149,9 @@
       "info7": "(WARP must be enabled) Add WARP IP route to ruleTag warp-ip.",
       "info8": "(WARP must be enabled) Add WARP domain route to ruleTag warp-domain.",
       "option7": "Outbound relay",
-      "info9": "Manage relay nodes, all-traffic/domain policies and imported share links"
+      "info9": "Manage relay nodes, all-traffic/domain policies and imported share links",
+      "option8": "View / Delete Custom Routing Rules",
+      "info10": "View saved block/warp custom rules and default block switches, delete individual entries, or clear all"
     },
     "sni_config": {
       "title": "SNI Configuration",
@@ -209,7 +199,9 @@
       "option5": "Export edge deployment package",
       "option6": "Disable virtual LAN",
       "info": "Initial release supports Linux, IPv4, and non-overlapping private CIDRs; only declared remote CIDRs are routed"
-    }
+    },
+    "back": "Back",
+    "press_enter": "Press Enter to return to menu..."
   },
   "handler": {
     "script": {
@@ -318,7 +310,8 @@
       "start_fail": "Failed to start the Nginx service",
       "restart_fail": "Failed to restart the Nginx service",
       "enable_fail": "Failed to enable the Nginx service at boot",
-      "active_fail": "The Nginx service did not become active"
+      "active_fail": "The Nginx service did not become active",
+      "install_mode_cancel": "Cancel installation"
     },
     "gh_proxy": {
       "prompt": "In mainland China, use GitHub proxy for download [y/N]: ",
@@ -425,10 +418,14 @@
       "unverified": "Could not verify the certificate chain or TLS 1.3 records. Installation stopped. Check connectivity, certificate trust and SNI.",
       "invalid": "ML-DSA-65 validation failed. Installation stopped. Check the target, serverNames and script files.",
       "checked": "ML-DSA-65 checks passed for every target/SNI pair ({count} total).",
-      "prompt": "Enable ML-DSA-65 post-quantum signature verification? (y/N, default: N)",
+      "prompt": "Enable ML-DSA-65 post-quantum signature verification [y/N]: ",
       "generating": "Generating an ML-DSA-65 post-quantum key pair...",
       "generate_fail": "Failed to generate a complete ML-DSA-65 key pair; the existing configuration was not changed",
-      "generated": "ML-DSA-65 key pair generated"
+      "generated": "ML-DSA-65 key pair generated",
+      "recover_prompt": "Choose how to proceed:",
+      "recover_change_target": "Change REALITY target domain and re-check",
+      "recover_disable": "Disable ML-DSA-65 and continue installation",
+      "recover_disabled": "ML-DSA-65 disabled; continuing installation."
     },
     "reverse": {
       "enabled": "Reverse proxy enabled",
@@ -471,13 +468,18 @@
       "status_port": "Hub port",
       "status_server": "Hub address",
       "status_sites": "Sites",
-      "remove_prompt": "Enter site ID to remove: ",
+      "remove_prompt": "Enter site number or ID to remove (0 to cancel): ",
       "site_not_found": "Site not found",
       "site_removed": "Site removed",
-      "no_sites": "There are no sites to export",
-      "export_prompt": "Enter site ID to export: ",
+      "no_sites": "There are no sites configured",
+      "export_prompt": "Enter site number or ID to export (0 to cancel): ",
       "exported": "Edge deployment directory",
-      "archive": "Edge archive"
+      "archive": "Edge archive",
+      "mode_invalid": "Invalid mode, enter 1 or 2",
+      "interface_invalid": "Invalid interface name (e.g. eth1 / br0)",
+      "remove_last_warning": "Warning: this is the last site; removing it will automatically disable Virtual LAN.",
+      "remove_confirm": "Confirm removing site {site}? [y/N]: ",
+      "remove_cancelled": "Site removal cancelled"
     },
     "docker_unavailable": "Docker daemon is not running. Start it first (systemctl start docker).",
     "docker_start_fail": "Failed to start the Docker service.",
@@ -490,7 +492,7 @@
       "mode": "Mode",
       "saved": "Relay settings applied.",
       "config_unavailable": "Cannot read the current Xray configuration; operation aborted.",
-      "edit_hint": "Edit: Enter keeps the current value; - clears an optional value. Credentials are hidden.",
+      "edit_hint": "Edit: Enter keeps the current value; - clears an optional value; !q cancels. Credentials are hidden.",
       "invalid_node": "Invalid relay node. Check IP, port, protocol parameters, and references to local Xray listeners.",
       "active_delete": "This node is active. Select another node or turn the relay off before deleting it.",
       "confirm_delete": "Delete this node? [y/N]",
@@ -503,7 +505,7 @@
       "udp_fail": "UDP DNS proxy request failed or timed out (1.1.1.1:53). Check node UDP support and firewall rules.",
       "udp_unknown": "python3 is unavailable; UDP test status is unknown.",
       "udp_scope": "The UDP test covers DNS only, not all UDP ports. Vision UDP 443 behavior depends on flow.",
-      "mode_prompt": "Policy [1=all traffic, 2=domains]:",
+      "mode_prompt": "Policy [1=all traffic, 2=domains, 0=cancel]:",
       "domains_prompt": "Enter domains separated by commas or newlines; a blank line finishes input. example.com includes subdomains; full:api.example.com is exact.",
       "invalid_domains": "Invalid domain list; nothing was applied.",
       "preview": "Node to apply (credentials hidden):",
@@ -513,12 +515,43 @@
       "choose": "Select:",
       "import_requirements": "Importing share links requires python3.",
       "invalid_link": "Invalid or unsupported share link; nothing saved (CDN and Fallback combinations are unsupported).",
-      "imported_edit": "This node was imported [1=rename, 2=replace share link]:"
+      "imported_edit": "This node was imported [1=rename, 2=replace share link]:",
+      "retry_prompt": "Re-enter this node? [Y/n]"
+    },
+    "common": {
+      "cancel_hint": "enter 0 or !q to cancel",
+      "retry_or_cancel": "Please try again, or enter !q to cancel."
+    },
+    "routing_manage": {
+      "title": "Manage Custom Routing Rules",
+      "default_blocks": "Default block switches",
+      "empty": "No custom routing rules are currently saved",
+      "action_delete": "Delete a single rule entry",
+      "action_clear": "Clear all custom rules",
+      "delete_prompt": "Enter rule number to delete",
+      "deleted": "Deleted rule entry",
+      "clear_confirm": "Clear all custom routing rules (default BT/CN/AD switches are kept)?",
+      "clear_cancelled": "Clear cancelled",
+      "cleared": "All custom routing rules cleared"
+    },
+    "summary": {
+      "title": "Installation Summary",
+      "protocol": "Protocol",
+      "nodes": "Nodes",
+      "port": "Listen Port",
+      "cdn_backend": "CDN Backend",
+      "web_backend": "Decoy Site",
+      "nginx_mode": "Nginx Install Mode",
+      "default_blocks": "Default Blocks",
+      "custom_rules": "Custom Rules",
+      "custom_rules_reset": "Existing custom rules will be cleared",
+      "confirm": "Proceed with installation using these settings?",
+      "cancelled": "Installation cancelled; no changes were made."
     }
   },
   "read": {
     "version": "Custom version (e.g. v1.0.0): ",
-    "rules": "Reset routing rules [y/N] ?",
+    "rules": "Existing custom routing rules found. Clear and reset them [y/N] ?",
     "block_bt": "Enable bittorrent blocking [Y/n] ?",
     "block_cn": "Enable China IP blocking [Y/n] ?",
     "block_ad": "Enable ad blocking [Y/n] ?",
@@ -563,7 +596,10 @@
       "username": "SOCKS5 username (empty for no authentication; hidden):",
       "password": "SOCKS5 password (hidden):",
       "shareLink": "Paste one node share link (hidden):"
-    }
+    },
+    "yes_no_invalid": "Invalid input; enter y/yes or n/no (or press Enter for default)",
+    "route_ip_invalid": "Invalid IP/CIDR/geoip rule (e.g. 1.1.1.1, 10.0.0.0/8, geoip:cn)",
+    "route_domain_invalid": "Invalid domain rule (e.g. example.com, domain:google.com, geosite:cn; do not include http://)"
   },
   "share": {
     "xdns_json": "XDNS client JSON (contains credentials, keep private)",

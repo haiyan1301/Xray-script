@@ -344,3 +344,31 @@ function read_line_or_abort() {
     fi
     printf '%s\n' "${value}"
 }
+
+# =============================================================================
+# 函数名称: parse_yes_no
+# 功能描述: 统一解析交互式 yes/no 输入（去首尾空白，大小写不敏感，接受 y/yes/n/no）。
+# 参数:
+#   $1: 用户输入原始字符串
+#   $2: 空输入时的默认值（y 或 n；留空表示拒绝空输入）
+# 输出: y 或 n
+# 返回值: 0-合法 1-非法
+# =============================================================================
+function parse_yes_no() {
+    local raw="${1:-}"
+    local default="${2:-}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    if [[ -z "${raw}" ]]; then
+        case "${default,,}" in
+        y | yes) printf 'y\n'; return 0 ;;
+        n | no) printf 'n\n'; return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
+    case "${raw,,}" in
+    y | yes) printf 'y\n'; return 0 ;;
+    n | no) printf 'n\n'; return 0 ;;
+    *) return 1 ;;
+    esac
+}

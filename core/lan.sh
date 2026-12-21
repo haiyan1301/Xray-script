@@ -352,16 +352,30 @@ function handler_lan_add_site() {
         fi
     done
 
-    printf "${GREEN}[LAN]${NC} %s" "$(lan_text mode_prompt)" >&2
-    mode_choice="$(read_line_or_abort)" || return 1
-    mode_choice="${mode_choice:-1}"
+    while true; do
+        printf '%b[LAN]%b %s' "${GREEN}" "${NC}" "$(lan_text mode_prompt)" >&2
+        mode_choice="$(read_line_or_abort)" || return 1
+        mode_choice="${mode_choice#"${mode_choice%%[![:space:]]*}"}"
+        mode_choice="${mode_choice%"${mode_choice##*[![:space:]]}"}"
+        mode_choice="${mode_choice:-1}"
+        if [[ "${mode_choice}" == '1' || "${mode_choice}" == '2' ]]; then
+            break
+        fi
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text mode_invalid)" >&2
+    done
     mode='host'
     lan_interface=''
     if [[ "${mode_choice}" == '2' ]]; then
         mode='gateway'
-        while [[ -z "${lan_interface}" || ! "${lan_interface}" =~ ^[a-zA-Z0-9_.:-]+$ ]]; do
-            printf "${GREEN}[LAN]${NC} %s" "$(lan_text interface_prompt)" >&2
+        while true; do
+            printf '%b[LAN]%b %s' "${GREEN}" "${NC}" "$(lan_text interface_prompt)" >&2
             lan_interface="$(read_line_or_abort)" || return 1
+            lan_interface="${lan_interface#"${lan_interface%%[![:space:]]*}"}"
+            lan_interface="${lan_interface%"${lan_interface##*[![:space:]]}"}"
+            if [[ -n "${lan_interface}" && "${lan_interface}" =~ ^[a-zA-Z0-9_.:-]+$ ]]; then
+                break
+            fi
+            echo -e "${YELLOW}[LAN]${NC} $(lan_text interface_invalid)" >&2
         done
     fi
 
@@ -418,7 +432,7 @@ function handler_lan_enable() {
     fi
 
     while true; do
-        printf "${GREEN}[LAN]${NC} %s" "$(lan_text port_prompt)" >&2
+        printf '%b[LAN]%b %s' "${GREEN}" "${NC}" "$(lan_text port_prompt)" >&2
         port="$(read_line_or_abort)" || return 1
         port="${port:-9443}"
         lan_port_is_available "${port}" && break
@@ -428,7 +442,7 @@ function handler_lan_enable() {
     target="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.serverNames[0] // .xray.target // ""')"
     target="${target:-www.microsoft.com}"
     while true; do
-        printf "${GREEN}[LAN]${NC} %s [%s]: " "$(lan_text target_prompt)" "${target}" >&2
+        printf '%b[LAN]%b %s [%s]: ' "${GREEN}" "${NC}" "$(lan_text target_prompt)" "${target}" >&2
         server_name="$(read_line_or_abort)" || return 1
         server_name="${server_name:-${target}}"
         lan_validate_server_name "${server_name}" && break
@@ -437,10 +451,16 @@ function handler_lan_enable() {
     target="${server_name}"
 
     server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress // ""')"
+    local addr_label
+    addr_label="$(lan_text server_address_prompt)"
+    addr_label="${addr_label%:[[:space:]]}"
+    addr_label="${addr_label%:}"
     while true; do
-        printf "${GREEN}[LAN]${NC} %s" "$(lan_text server_address_prompt)" >&2
-        [[ -n "${server_address}" ]] && printf " [%s]" "${server_address}" >&2
-        printf ': ' >&2
+        if [[ -n "${server_address}" ]]; then
+            printf '%b[LAN]%b %s [%s]: ' "${GREEN}" "${NC}" "${addr_label}" "${server_address}" >&2
+        else
+            printf '%b[LAN]%b %s: ' "${GREEN}" "${NC}" "${addr_label}" >&2
+        fi
         entered_server_address="$(read_line_or_abort)" || return 1
         entered_server_address="${entered_server_address:-${server_address}}"
         if lan_validate_host "${entered_server_address}"; then
@@ -538,24 +558,63 @@ function handler_lan_list() {
     echo "$(lan_text status_server): $(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress // "-"')"
     echo "$(lan_text status_sites): ${count}"
     echo "------------------------------------------------------"
-    echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.sites[]? | "\(.id)\t\(.name)\t\(.mode)\t\(.localCidrs | join(","))"'
+    echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | to_entries[] | "\(.key + 1))\t\(.value.id)\t\(.value.name)\t\(.value.mode)\t\(.value.localCidrs | join(","))"'
+}
+
+# 支持按序号 (1..N) 或地点 ID 选择站点；输入 0 或空串取消。
+function lan_select_site_id() {
+    local prompt_key="$1"
+    local site_count choice resolved
+    site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
+    if [[ "${site_count}" -eq 0 ]]; then
+        echo -e "${RED}[LAN]${NC} $(lan_text no_sites)" >&2
+        return 1
+    fi
+    handler_lan_list >&2
+    while true; do
+        printf '%b[LAN]%b %s' "${GREEN}" "${NC}" "$(lan_text "${prompt_key}")" >&2
+        choice="$(read_line_or_abort)" || return 1
+        choice="${choice#"${choice%%[![:space:]]*}"}"
+        choice="${choice%"${choice##*[![:space:]]}"}"
+        [[ -z "${choice}" || "${choice}" == '0' ]] && return 1
+        if [[ "${choice}" =~ ^[1-9][0-9]*$ ]] && ((choice <= site_count)); then
+            resolved="$(echo "${SCRIPT_CONFIG}" | jq -r --argjson idx "$((choice - 1))" '.xray.lan.sites[$idx].id // empty')"
+            if [[ -n "${resolved}" ]]; then
+                printf '%s\n' "${resolved}"
+                return 0
+            fi
+        fi
+        choice="${choice,,}"
+        if lan_validate_site_id "${choice}" &&
+            echo "${SCRIPT_CONFIG}" | jq -e --arg id "${choice}" 'any(.xray.lan.sites[]?; .id == $id)' >/dev/null; then
+            printf '%s\n' "${choice}"
+            return 0
+        fi
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text site_not_found)" >&2
+    done
 }
 
 function handler_lan_remove_site() {
-    local site_id count site_count enabled port close_firewall=0
+    local site_id site_count enabled port close_firewall=0 confirm parsed_confirm
     local previous_script_config="${SCRIPT_CONFIG}" previous_xray_config
-    handler_lan_list >&2
-    printf "${GREEN}[LAN]${NC} %s" "$(lan_text remove_prompt)" >&2
-    read -r site_id
-    site_id="${site_id,,}"
-    lan_validate_site_id "${site_id}" || return 1
-    count="$(echo "${SCRIPT_CONFIG}" | jq --arg id "${site_id}" '[.xray.lan.sites[]? | select(.id == $id)] | length')"
-    if [[ "${count}" -eq 0 ]]; then
-        echo -e "${RED}[LAN]${NC} $(lan_text site_not_found)" >&2
-        return 1
-    fi
+    site_id="$(lan_select_site_id remove_prompt)" || return 0
     site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
     enabled="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.enabled // 0')" || return 1
+    if [[ "${site_count}" -eq 1 && "${enabled}" -eq 1 ]]; then
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text remove_last_warning)" >&2
+    fi
+    while true; do
+        printf '%b[LAN]%b %s' "${YELLOW}" "${NC}" "$(lan_text remove_confirm | sed "s/{site}/${site_id}/g")" >&2
+        confirm="$(read_line_or_abort)" || return 1
+        if parsed_confirm="$(parse_yes_no "${confirm}" n)"; then
+            break
+        fi
+        echo -e "${YELLOW}[LAN]${NC} $(t '.handler.xdns.invalid_choice')" >&2
+    done
+    if [[ "${parsed_confirm}" != 'y' ]]; then
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text remove_cancelled)" >&2
+        return 0
+    fi
     port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port // empty')" || return 1
     previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || return 1
     if [[ "${site_count}" -eq 1 && "${enabled}" -eq 1 ]]; then
@@ -596,12 +655,11 @@ function handler_lan_export_site() {
     fi
     site_id="${1:-}"
     if [[ -z "${site_id}" ]]; then
-        handler_lan_list >&2
-        printf "${GREEN}[LAN]${NC} %s" "$(lan_text export_prompt)" >&2
-        read -r site_id
+        site_id="$(lan_select_site_id export_prompt)" || return 0
+    else
+        site_id="${site_id,,}"
+        lan_validate_site_id "${site_id}" || return 1
     fi
-    site_id="${site_id,,}"
-    lan_validate_site_id "${site_id}" || return 1
     site="$(echo "${SCRIPT_CONFIG}" | jq -c --arg id "${site_id}" '.xray.lan.sites[]? | select(.id == $id)')"
     if [[ -z "${site}" ]]; then
         echo -e "${RED}[LAN]${NC} $(lan_text site_not_found)" >&2

@@ -267,7 +267,7 @@ declare -A FIELD_TYPE=(
     [warp-ip]=rule [warp-domain]=rule [block-ip]=rule [block-domain]=rule
 )
 
-# handler 侧的后处理钩子（'' = 原样使用 read.sh 的输出，如 4 个 rule 字段与 auto-geo）。
+# handler 侧的后处理钩子（'' = 原样使用 read.sh 的输出，如 auto-geo）。
 # 表里只存函数名，钩子本体留在 core/handler.sh，共享库因此不依赖 handler 内部函数。
 declare -A FIELD_HOOK=(
     [rules]=field_hook_default_N [block-bt]=field_hook_default_Y
@@ -283,12 +283,41 @@ declare -A FIELD_HOOK=(
     [domain]=field_hook_domain [cdn]=field_hook_cdn
     [cdn-down]=field_hook_cdn_down [short]=field_hook_short
     [path]=field_hook_path [xhttp-mode]=field_hook_xhttp_mode
+    [warp-ip]=field_hook_route_ip [block-ip]=field_hook_route_ip
+    [warp-domain]=field_hook_route_domain [block-domain]=field_hook_route_domain
 )
 
 # 提问前额外打印的提示（i18n 键去掉 read. 前缀）
 declare -A FIELD_TIP=(
     [short]=short_id_tip [xhttp-mode]=xhttp_mode_tip
 )
+
+# =============================================================================
+# 函数名称: config_menu_items
+# 功能描述: 生成「管理配置」菜单当前可见的操作标识列表（单源定义，menu.sh 与
+#           main.sh 共享，确保连续编号与分发逻辑始终严格一致，不出现跳号）。
+# 参数:
+#   $1: 当前协议 tag（可为空）
+#   $2: 是否启用 XDNS（1=启用，0=未启用）
+# 输出: 每行一个操作标识
+# =============================================================================
+function config_menu_items() {
+    local config_tag="${1:-}"
+    local has_xdns="${2:-0}"
+
+    printf '%s\n' 'reconfigure'
+    printf '%s\n' 'routing'
+    if [[ "${config_tag,,}" == 'cdn' || "${config_tag,,}" == 'sni' ]]; then
+        printf '%s\n' 'web_mode'
+    fi
+    if protocol_reads_public_port "${config_tag}" && [[ "${has_xdns}" != '1' ]]; then
+        printf '%s\n' 'change_port'
+    fi
+    printf '%s\n' 'geodata_cron'
+    printf '%s\n' 'language'
+    printf '%s\n' 'reverse'
+    printf '%s\n' 'lan'
+}
 
 function field_known() {
     local opt
