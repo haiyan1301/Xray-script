@@ -11,9 +11,10 @@ ExecStartPost=/usr/local/libexec/xray-lan-net start
 ExecStopPost=/usr/local/libexec/xray-lan-net stop
 Restart=on-failure
 RestartSec=3
+RestartPreventExitStatus=23
 LimitNOFILE=1048576
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=true
 
 [Install]

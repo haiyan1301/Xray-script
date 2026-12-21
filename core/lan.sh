@@ -19,11 +19,11 @@ function lan_trim() {
 
 function lan_ipv4_to_int() {
     local ip="$1"
-    local a b c d extra
-    IFS='.' read -r a b c d extra <<<"${ip}"
+    local a b c d
     # 每位最多 3 个数字：超长十进制串在 Bash 的 64 位算术里会回绕成合法八位组
-    # （例如 18446744073709551617 会变成 1），必须先在字符串层拦下。
-    [[ -z "${extra}" && "${a}" =~ ^[0-9]{1,3}$ && "${b}" =~ ^[0-9]{1,3}$ && "${c}" =~ ^[0-9]{1,3}$ && "${d}" =~ ^[0-9]{1,3}$ ]] || return 1
+    # （例如 18446744073709551617 会变成 1），必须先在字符串层拦下，同时拒绝尾随点。
+    [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS='.' read -r a b c d <<<"${ip}"
     a=$((10#${a}))
     b=$((10#${b}))
     c=$((10#${c}))
@@ -139,11 +139,43 @@ function lan_validate_host() {
 
 function lan_validate_server_name() {
     local value="$1"
-    [[ "${value}" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$ ]]
+    valid_domain "${value}"
+}
+
+function lan_check_xray_version() {
+    local version_output version_line major minor patch
+    command -v xray >/dev/null 2>&1 || return 1
+    version_output="$(xray version 2>/dev/null || true)"
+    version_line="${version_output%%$'\n'*}"
+    if [[ "${version_line}" =~ [Vv]?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        major=$((10#${BASH_REMATCH[1]}))
+        minor=$((10#${BASH_REMATCH[2]}))
+        patch=$((10#${BASH_REMATCH[3]}))
+        if ((major < 26 || (major == 26 && minor < 5) || (major == 26 && minor == 5 && patch < 3))); then
+            return 2
+        fi
+    fi
+    return 0
+}
+
+function lan_listen_address() {
+    local server_address="$1"
+    if valid_ipv6_literal "${server_address}"; then
+        printf '%s' '::'
+    elif valid_ipv4_literal "${server_address}"; then
+        printf '%s' '0.0.0.0'
+    elif [[ -s /proc/net/if_inet6 ]]; then
+        # Go/Xray 在 Linux 上监听 "::" 时默认开启双栈（IPV6_V6ONLY=0），
+        # 同时兼容 IPv4 与 IPv6 边缘节点。
+        printf '%s' '::'
+    else
+        printf '%s' '0.0.0.0'
+    fi
 }
 
 function lan_port_is_available() {
     local port="$1"
+    local active_tag cdn_backend=''
     # 与 core/check.sh 的 check_port 同一套：先做字符串层限位再做算术。20 位十进制串
     # 进入 Bash 的 64 位算术会回绕（18446744073709551617 → 1），超大输入就会被当成
     # 合法端口，随后经 firewall_owned_open 放行到别的端口上。`^[1-9][0-9]*$` 已排除
@@ -154,12 +186,32 @@ function lan_port_is_available() {
     [[ "${port}" -ne "${XRAY_API_PORT}" ]] || return 1
 
     if echo "${SCRIPT_CONFIG}" | jq -e --argjson port "${port}" '
-        (.xray.port == $port) or
-        any(.xray.nodes[]?; (.port | tonumber) == $port) or
-        ((.xray.reverse // 0) == 1 and (.xray.reversePort // 8443) == $port) or
+        ((.xray.port // 0) | tonumber?) == $port or
+        any(.xray.nodes[]?; ((.port // 0) | tonumber?) == $port) or
+        (((.xray.reverse // 0) | tonumber?) == 1 and ((.xray.reversePort // 8443) | tonumber?) == $port) or
         (((.xray.warp // 0) | tonumber?) == 1 and $port == 40001)
-    ' >/dev/null; then
+    ' >/dev/null 2>&1; then
         return 1
+    fi
+
+    active_tag="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""' 2>/dev/null || true)"
+    if [[ -n "${active_tag}" ]]; then
+        if declare -F get_cdn_backend >/dev/null; then
+            cdn_backend="$(get_cdn_backend)"
+        else
+            cdn_backend="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnBackend // "nginx"' 2>/dev/null || echo 'nginx')"
+        fi
+        if [[ "${active_tag,,}" == 'sni' || ("${active_tag,,}" == 'cdn' && "${cdn_backend}" != 'xray') ]]; then
+            [[ "${port}" -ne 80 && "${port}" -ne 443 ]] || return 1
+        elif [[ "${active_tag,,}" == 'cdn' && "${cdn_backend}" == 'xray' ]]; then
+            [[ "${port}" -ne 443 ]] || return 1
+        fi
+    fi
+
+    if [[ "${LAN_SKIP_SOCKET_CHECK:-0}" != '1' ]] && command -v ss >/dev/null 2>&1; then
+        if [[ -n "$(ss -H -ltn "sport = :${port}" 2>/dev/null || true)" ]]; then
+            return 1
+        fi
     fi
     return 0
 }
@@ -177,8 +229,8 @@ function handler_apply_lan_config() {
     lan_strip_xray_config || return 1
 
     local enabled site_count
-    enabled="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.enabled // 0')"
-    site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')"
+    enabled="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.enabled // 0')" || return 1
+    site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
     [[ "${enabled}" -eq 1 && "${site_count}" -gt 0 ]] || return 0
 
     if ! echo "${SCRIPT_CONFIG}" | jq -e '
@@ -202,13 +254,15 @@ function handler_apply_lan_config() {
         return 1
     fi
 
-    local port target server_name private_key short_id sites clients inbound route_rules block_rule
-    port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port')"
-    target="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.target')"
-    server_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverName')"
-    private_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.privateKey')"
-    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId')"
-    sites="$(echo "${SCRIPT_CONFIG}" | jq -c '.xray.lan.sites')"
+    local port target server_name server_address listen_addr private_key short_id sites clients inbound route_rules block_rule
+    port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port')" || return 1
+    target="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.target')" || return 1
+    server_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverName')" || return 1
+    server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress')" || return 1
+    private_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.privateKey')" || return 1
+    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId')" || return 1
+    sites="$(echo "${SCRIPT_CONFIG}" | jq -c '.xray.lan.sites')" || return 1
+    listen_addr="$(lan_listen_address "${server_address}")"
 
     clients="$(echo "${sites}" | jq '[.[] | [
         {
@@ -224,9 +278,10 @@ function handler_apply_lan_config() {
             level: 0,
             reverse: {tag: .reverseTag}
         }
-    ]] | add')"
+    ]] | add')" || return 1
 
     inbound="$(jq -n \
+        --arg listen "${listen_addr}" \
         --argjson port "${port}" \
         --argjson clients "${clients}" \
         --arg target "${target}:443" \
@@ -235,7 +290,7 @@ function handler_apply_lan_config() {
         --arg shortId "${short_id}" '
         {
             tag: "lan-hub-in",
-            listen: "0.0.0.0",
+            listen: $listen,
             port: $port,
             protocol: "vless",
             settings: {
@@ -255,22 +310,25 @@ function handler_apply_lan_config() {
                 }
             },
             sniffing: {
-                enabled: true,
-                destOverride: ["http", "tls", "quic"],
-                routeOnly: true
+                enabled: false
             }
         }
-    ')"
+    ')" || return 1
 
+    # 仅允许其它站点的 access 用户路由至本站 reverse 隧道，避免站点自回环；
+    # 仅有一个站点时不生成空 user 数组规则（Xray 空 user 会匹配任意用户）。
     route_rules="$(echo "${sites}" | jq --argjson sites "${sites}" '
-        ($sites | map("lan-access-" + .id)) as $accessUsers |
-        [ .[] | {
-            ruleTag: ("lan-route-" + .id),
-            user: $accessUsers,
-            ip: .localCidrs,
-            outboundTag: .reverseTag
-        } ]
-    ')"
+        [ .[] as $site |
+            ($sites | map(select(.id != $site.id) | "lan-access-" + .id)) as $otherUsers |
+            select(($otherUsers | length) > 0) |
+            {
+                ruleTag: ("lan-route-" + $site.id),
+                user: $otherUsers,
+                ip: $site.localCidrs,
+                outboundTag: $site.reverseTag
+            }
+        ]
+    ')" || return 1
     block_rule="$(echo "${sites}" | jq '
         [.[].id as $id | "lan-access-" + $id, "lan-reverse-" + $id] as $users |
         {
@@ -278,7 +336,7 @@ function handler_apply_lan_config() {
             user: $users,
             outboundTag: "block"
         }
-    ')"
+    ')" || return 1
 
     XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq \
         --argjson inbound "${inbound}" \
@@ -291,7 +349,7 @@ function handler_apply_lan_config() {
         else
             .routing.rules = (.routing.rules[:$privateIndex] + $routeRules + [$blockRule] + .routing.rules[$privateIndex:])
         end
-    ')"
+    ')" || return 1
 }
 
 function handler_lan_open_firewall() {
@@ -412,45 +470,90 @@ function handler_lan_add_site() {
         return 1
     }
     apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" || return 1
-    handler_lan_export_all >/dev/null 2>&1 || true
+    if ! handler_lan_export_all; then
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text export_failed)" >&2
+    fi
     echo -e "${GREEN}[LAN]${NC} $(lan_text site_added): ${site_id}" >&2
     echo -e "${YELLOW}[LAN]${NC} $(lan_text redeploy_required)" >&2
 }
 
 function handler_lan_enable() {
-    local enabled xray_version port target server_name server_address entered_server_address key_pair private_key public_key short_id
+    local enabled xray_version version_status port default_port saved_port
+    local target main_tag main_target server_name saved_server_name
+    local server_address saved_server_address entered_server_address
+    local key_pair private_key public_key short_id existing_site_count
     local previous_script_config="${SCRIPT_CONFIG}" previous_xray_config=''
-    enabled="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.enabled // 0')"
+    enabled="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.enabled // 0')" || return 1
     if [[ "${enabled}" -eq 1 ]]; then
         echo -e "${YELLOW}[LAN]${NC} $(lan_text already_enabled)" >&2
         return 0
     fi
-    xray_version="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')"
+    xray_version="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')" || return 1
     if [[ -z "${xray_version}" ]] || ! command -v xray >/dev/null 2>&1; then
         echo -e "${RED}[LAN]${NC} $(lan_text xray_required)" >&2
         return 1
     fi
+    version_status=0
+    lan_check_xray_version || version_status=$?
+    if [[ "${version_status}" -eq 2 ]]; then
+        echo -e "${RED}[LAN]${NC} $(lan_text xray_version_too_old)" >&2
+        return 1
+    elif [[ "${version_status}" -ne 0 ]]; then
+        echo -e "${RED}[LAN]${NC} $(lan_text xray_required)" >&2
+        return 1
+    fi
 
+    saved_port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port // empty')" || return 1
+    saved_server_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverName // ""')" || return 1
+    saved_server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress // ""')" || return 1
+    existing_site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
+
+    default_port='9443'
+    if [[ -n "${saved_port}" ]] && lan_port_is_available "${saved_port}"; then
+        default_port="${saved_port}"
+    fi
+    local port_label
+    port_label="$(lan_text port_prompt)"
+    port_label="${port_label%:[[:space:]]}"
+    port_label="${port_label%:}"
     while true; do
-        printf '%b[LAN]%b %s' "${GREEN}" "${NC}" "$(lan_text port_prompt)" >&2
+        printf '%b[LAN]%b %s [%s]: ' "${GREEN}" "${NC}" "${port_label}" "${default_port}" >&2
         port="$(read_line_or_abort)" || return 1
-        port="${port:-9443}"
+        port="${port:-${default_port}}"
         lan_port_is_available "${port}" && break
         echo -e "${YELLOW}[LAN]${NC} $(lan_text port_invalid)" >&2
     done
 
-    target="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.serverNames[0] // .xray.target // ""')"
+    target=''
+    if [[ -n "${saved_server_name}" ]] && lan_validate_server_name "${saved_server_name}"; then
+        target="${saved_server_name}"
+    else
+        main_tag="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // ""')" || return 1
+        main_target="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.target // ""')" || return 1
+        if [[ "${main_tag,,}" != 'sni' && -n "${main_target}" ]] && lan_validate_server_name "${main_target}"; then
+            target="${main_target}"
+        fi
+    fi
     target="${target:-www.microsoft.com}"
     while true; do
         printf '%b[LAN]%b %s [%s]: ' "${GREEN}" "${NC}" "$(lan_text target_prompt)" "${target}" >&2
         server_name="$(read_line_or_abort)" || return 1
         server_name="${server_name:-${target}}"
-        lan_validate_server_name "${server_name}" && break
-        echo -e "${YELLOW}[LAN]${NC} $(lan_text host_invalid)" >&2
+        if ! lan_validate_server_name "${server_name}"; then
+            echo -e "${YELLOW}[LAN]${NC} $(lan_text host_invalid)" >&2
+            continue
+        fi
+        if [[ "${LAN_SKIP_DOMAIN_CHECK:-0}" != '1' ]] && declare -F exec_check >/dev/null; then
+            if ! exec_check '--domain' "${server_name}"; then
+                echo -e "${YELLOW}[LAN]${NC} $(lan_text target_check_failed)" >&2
+                continue
+            fi
+        fi
+        break
     done
     target="${server_name}"
 
-    server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress // ""')"
+    server_address="${saved_server_address}"
     local addr_label
     addr_label="$(lan_text server_address_prompt)"
     addr_label="${addr_label%:[[:space:]]}"
@@ -473,9 +576,9 @@ function handler_lan_enable() {
     # 已存在身份时默认复用：禁用只是关掉 enabled，密钥与站点都会保留；再次启用
     # 若静默轮换密钥，已部署客户端（配置里固定了旧公钥 / Short ID）会全部失联。
     # 需要换身份时，先清空 .xray.lan 的 privateKey/publicKey/shortId 再启用。
-    private_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.privateKey // ""')"
-    public_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.publicKey // ""')"
-    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId // ""')"
+    private_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.privateKey // ""')" || return 1
+    public_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.publicKey // ""')" || return 1
+    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId // ""')" || return 1
     if [[ -n "${private_key}" && -n "${public_key}" && -n "${short_id}" ]]; then
         echo -e "${GREEN}[LAN]${NC} $(lan_text identity_reused)" >&2
     else
@@ -524,8 +627,14 @@ function handler_lan_enable() {
         return 1
     }
     apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" || return 1
-    handler_lan_export_all >/dev/null 2>&1 || true
+    if ! handler_lan_export_all; then
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text export_failed)" >&2
+    fi
     echo -e "${GREEN}[LAN]${NC} $(lan_text enabled)" >&2
+    if [[ "${existing_site_count}" -gt 0 ]] &&
+        [[ "${port}" != "${saved_port}" || "${server_name}" != "${saved_server_name}" || "${server_address}" != "${saved_server_address}" ]]; then
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text redeploy_required)" >&2
+    fi
 }
 
 function handler_lan_disable() {
@@ -577,7 +686,8 @@ function lan_select_site_id() {
         choice="${choice#"${choice%%[![:space:]]*}"}"
         choice="${choice%"${choice##*[![:space:]]}"}"
         [[ -z "${choice}" || "${choice}" == '0' ]] && return 1
-        if [[ "${choice}" =~ ^[1-9][0-9]*$ ]] && ((choice <= site_count)); then
+        # 先做长度闸门再进入 Bash 64 位算术，防止 2^64 / 2^64+1 回绕成 0/-1 或 1 误选站点。
+        if [[ "${choice}" =~ ^[1-9][0-9]*$ && "${#choice}" -le "${#site_count}" ]] && ((choice <= site_count)); then
             resolved="$(echo "${SCRIPT_CONFIG}" | jq -r --argjson idx "$((choice - 1))" '.xray.lan.sites[$idx].id // empty')"
             if [[ -n "${resolved}" ]]; then
                 printf '%s\n' "${resolved}"
@@ -595,7 +705,7 @@ function lan_select_site_id() {
 }
 
 function handler_lan_remove_site() {
-    local site_id site_count enabled port close_firewall=0 confirm parsed_confirm
+    local site_id site_count remaining_count enabled port close_firewall=0 confirm parsed_confirm
     local previous_script_config="${SCRIPT_CONFIG}" previous_xray_config
     site_id="$(lan_select_site_id remove_prompt)" || return 0
     site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
@@ -615,11 +725,13 @@ function handler_lan_remove_site() {
         echo -e "${YELLOW}[LAN]${NC} $(lan_text remove_cancelled)" >&2
         return 0
     fi
-    port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port // empty')" || return 1
-    previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || return 1
-    if [[ "${site_count}" -eq 1 && "${enabled}" -eq 1 ]]; then
-        handler_lan_close_firewall "${port}" 1 || return 1
-        close_firewall=1
+    if [[ "${enabled}" -eq 1 ]]; then
+        port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port // empty')" || return 1
+        previous_xray_config="$(jq '.' "${XRAY_CONFIG_PATH}")" || return 1
+        if [[ "${site_count}" -eq 1 ]]; then
+            handler_lan_close_firewall "${port}" 1 || return 1
+            close_firewall=1
+        fi
     fi
     SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg id "${site_id}" '
         .xray.lan.sites |= map(select(.id != $id)) |
@@ -631,24 +743,37 @@ function handler_lan_remove_site() {
         fi
         return 1
     }
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
-        if [[ "${close_firewall}" -eq 1 ]]; then
-            firewall_owned_restore_feature \
-                "${previous_script_config}" 'lan' "${port}" tcp || true
+    if [[ "${enabled}" -eq 1 ]]; then
+        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+            if [[ "${close_firewall}" -eq 1 ]]; then
+                firewall_owned_restore_feature \
+                    "${previous_script_config}" 'lan' "${port}" tcp || true
+            fi
+            return 1
         fi
-        return 1
+    else
+        # 组网已禁用时移除站点不影响运行中的 Xray 配置，直接落盘脚本状态避免无谓重启服务。
+        if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
+            SCRIPT_CONFIG="${previous_script_config}"
+            return 1
+        fi
     fi
-    rm -rf "${SCRIPT_CONFIG_DIR}/lan/${site_id}"
-    rm -f "${SCRIPT_CONFIG_DIR}/lan/xray-lan-${site_id}.tar.gz"
-    handler_lan_export_all >/dev/null 2>&1 || true
+    rm -rf -- "${SCRIPT_CONFIG_DIR}/lan/${site_id}"
+    rm -f -- "${SCRIPT_CONFIG_DIR}/lan/xray-lan-${site_id}.tar.gz"
+    remaining_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || remaining_count=0
     echo -e "${GREEN}[LAN]${NC} $(lan_text site_removed): ${site_id}" >&2
-    echo -e "${YELLOW}[LAN]${NC} $(lan_text redeploy_required)" >&2
+    if [[ "${remaining_count}" -gt 0 ]]; then
+        if ! handler_lan_export_all; then
+            echo -e "${YELLOW}[LAN]${NC} $(lan_text export_failed)" >&2
+        fi
+        echo -e "${YELLOW}[LAN]${NC} $(lan_text redeploy_required)" >&2
+    fi
 }
 
 function handler_lan_export_site() {
     local site_id site site_count server_address port server_name public_key short_id tun_name mtu remote_cidrs local_cidrs mode lan_interface
     local access_uuid reverse_uuid reverse_in stream_settings config metadata export_root export_dir archive
-    site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')"
+    site_count="$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.lan.sites // []) | length')" || return 1
     if [[ "${site_count}" -eq 0 ]]; then
         echo -e "${RED}[LAN]${NC} $(lan_text no_sites)" >&2
         return 1
@@ -660,25 +785,44 @@ function handler_lan_export_site() {
         site_id="${site_id,,}"
         lan_validate_site_id "${site_id}" || return 1
     fi
-    site="$(echo "${SCRIPT_CONFIG}" | jq -c --arg id "${site_id}" '.xray.lan.sites[]? | select(.id == $id)')"
+    site="$(echo "${SCRIPT_CONFIG}" | jq -c --arg id "${site_id}" '.xray.lan.sites[]? | select(.id == $id)')" || return 1
     if [[ -z "${site}" ]]; then
         echo -e "${RED}[LAN]${NC} $(lan_text site_not_found)" >&2
         return 1
     fi
 
-    server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress')"
-    port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port')"
-    server_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverName')"
-    public_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.publicKey')"
-    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId')"
-    tun_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.tunName // "xray0"')"
-    mtu="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.mtu // 1400')"
-    remote_cidrs="$(echo "${SCRIPT_CONFIG}" | jq -c --arg id "${site_id}" '[.xray.lan.sites[] | select(.id != $id) | .localCidrs[]] | unique')"
-    local_cidrs="$(echo "${site}" | jq -c '.localCidrs')"
-    mode="$(echo "${site}" | jq -r '.mode')"
-    lan_interface="$(echo "${site}" | jq -r '.lanInterface')"
-    access_uuid="$(echo "${site}" | jq -r '.accessUuid')"
-    reverse_uuid="$(echo "${site}" | jq -r '.reverseUuid')"
+    if ! echo "${SCRIPT_CONFIG}" | jq -e --arg id "${site_id}" '
+        .xray.lan as $lan |
+        ($lan.port | type) == "number" and $lan.port >= 1 and $lan.port <= 65535 and
+        (($lan.mtu // 1400) | type) == "number" and ($lan.mtu // 1400) >= 576 and
+        all([$lan.serverAddress, $lan.serverName, $lan.publicKey, $lan.shortId][];
+            type == "string" and length > 0
+        ) and
+        any($lan.sites[]?;
+            .id == $id and
+            (.accessUuid | type) == "string" and (.accessUuid | length) > 0 and
+            (.reverseUuid | type) == "string" and (.reverseUuid | length) > 0 and
+            (.localCidrs | type) == "array" and (.localCidrs | length) > 0 and
+            all(.localCidrs[]; type == "string" and length > 0)
+        )
+    ' >/dev/null; then
+        echo -e "${RED}[LAN]${NC} $(lan_text invalid_state)" >&2
+        return 1
+    fi
+
+    server_address="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverAddress')" || return 1
+    port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.port')" || return 1
+    server_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.serverName')" || return 1
+    public_key="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.publicKey')" || return 1
+    short_id="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.shortId')" || return 1
+    tun_name="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.tunName // "xray0"')" || return 1
+    mtu="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.mtu // 1400')" || return 1
+    remote_cidrs="$(echo "${SCRIPT_CONFIG}" | jq -c --arg id "${site_id}" '[.xray.lan.sites[] | select(.id != $id) | .localCidrs[]] | unique')" || return 1
+    local_cidrs="$(echo "${site}" | jq -c '.localCidrs')" || return 1
+    mode="$(echo "${site}" | jq -r '.mode // "host"')" || return 1
+    lan_interface="$(echo "${site}" | jq -r '.lanInterface // ""')" || return 1
+    access_uuid="$(echo "${site}" | jq -r '.accessUuid')" || return 1
+    reverse_uuid="$(echo "${site}" | jq -r '.reverseUuid')" || return 1
     reverse_in="lan-in-${site_id}"
 
     stream_settings="$(jq -n \
@@ -696,7 +840,7 @@ function handler_lan_export_site() {
                 spiderX: "/"
             }
         }
-    ')"
+    ')" || return 1
 
     config="$(jq -n \
         --arg tunName "${tun_name}" \
@@ -707,21 +851,30 @@ function handler_lan_export_site() {
         --arg accessUuid "${access_uuid}" \
         --arg reverseUuid "${reverse_uuid}" \
         --argjson stream "${stream_settings}" \
-        --argjson localCidrs "${local_cidrs}" '
+        --argjson localCidrs "${local_cidrs}" \
+        --argjson remoteCidrs "${remote_cidrs}" '
         {
             log: {loglevel: "warning"},
             routing: {
-                rules: [
-                    {ruleTag: "lan-reverse-local", inboundTag: [$reverseIn], outboundTag: "lan-local"},
-                    {ruleTag: "lan-tun-to-hub", inboundTag: ["lan-tun"], outboundTag: "lan-to-hub"}
-                ]
+                rules: (
+                    [
+                        {ruleTag: "lan-reverse-local", inboundTag: [$reverseIn], ip: $localCidrs, outboundTag: "lan-local"},
+                        {ruleTag: "lan-reverse-deny", inboundTag: [$reverseIn], outboundTag: "block"}
+                    ] +
+                    (if ($remoteCidrs | length) > 0 then
+                        [{ruleTag: "lan-tun-to-hub", inboundTag: ["lan-tun"], ip: $remoteCidrs, outboundTag: "lan-to-hub"}]
+                    else [] end) +
+                    [
+                        {ruleTag: "lan-tun-deny", inboundTag: ["lan-tun"], outboundTag: "block"}
+                    ]
+                )
             },
             inbounds: [
                 {
                     tag: "lan-tun",
                     port: 0,
                     protocol: "tun",
-                    settings: {name: $tunName, MTU: $mtu}
+                    settings: {name: $tunName, mtu: $mtu}
                 }
             ],
             outbounds: [
@@ -732,7 +885,7 @@ function handler_lan_export_site() {
                         address: $address,
                         port: $port,
                         id: $accessUuid,
-                        flow: "xtls-rprx-vision",
+                        flow: "xtls-rprx-vision-udp443",
                         encryption: "none"
                     },
                     streamSettings: $stream
@@ -754,13 +907,15 @@ function handler_lan_export_site() {
                     tag: "lan-local",
                     protocol: "freedom",
                     settings: {
-                        finalRules: ($localCidrs | map({action: "allow", network: "tcp,udp", ip: .}))
+                        finalRules: [
+                            {action: "allow", network: "tcp,udp", ip: $localCidrs}
+                        ]
                     }
                 },
                 {tag: "block", protocol: "blackhole"}
             ]
         }
-    ')"
+    ')" || return 1
     metadata="$(jq -n \
         --arg id "${site_id}" \
         --arg tunName "${tun_name}" \
@@ -778,33 +933,37 @@ function handler_lan_export_site() {
             localCidrs: $localCidrs,
             remoteCidrs: $remoteCidrs
         }
-    ')"
+    ')" || return 1
 
     export_root="${SCRIPT_CONFIG_DIR}/lan"
     export_dir="${export_root}/${site_id}"
-    mkdir -p "${export_dir}"
-    chmod 700 "${export_root}" "${export_dir}"
-    printf '%s\n' "${config}" >"${export_dir}/config.json"
-    printf '%s\n' "${metadata}" >"${export_dir}/site.json"
-    cp -f "${CONFIG_DIR}/lan/install-edge.sh" "${export_dir}/install.sh"
-    cp -f "${CONFIG_DIR}/lan/xray-lan-net.sh" "${export_dir}/xray-lan-net.sh"
-    cp -f "${CONFIG_DIR}/lan/xray-lan.service" "${export_dir}/xray-lan.service"
-    cp -f "${CONFIG_DIR}/lan/README.txt" "${export_dir}/README.txt"
-    chmod 600 "${export_dir}/config.json" "${export_dir}/site.json"
-    chmod 700 "${export_dir}/install.sh" "${export_dir}/xray-lan-net.sh"
-
     archive="${export_root}/xray-lan-${site_id}.tar.gz"
-    if command -v tar &>/dev/null; then
-        tar -C "${export_root}" -czf "${archive}" "${site_id}"
-        chmod 600 "${archive}"
-    fi
+    (
+        umask 077
+        mkdir -p "${export_dir}" || exit 1
+        chmod 700 "${export_root}" "${export_dir}" || exit 1
+        printf '%s\n' "${config}" >"${export_dir}/config.json" || exit 1
+        printf '%s\n' "${metadata}" >"${export_dir}/site.json" || exit 1
+        cp -f "${CONFIG_DIR}/lan/install-edge.sh" "${export_dir}/install.sh" || exit 1
+        cp -f "${CONFIG_DIR}/lan/xray-lan-net.sh" "${export_dir}/xray-lan-net.sh" || exit 1
+        cp -f "${CONFIG_DIR}/lan/xray-lan.service" "${export_dir}/xray-lan.service" || exit 1
+        cp -f "${CONFIG_DIR}/lan/README.txt" "${export_dir}/README.txt" || exit 1
+        chmod 600 "${export_dir}/config.json" "${export_dir}/site.json" || exit 1
+        chmod 700 "${export_dir}/install.sh" "${export_dir}/xray-lan-net.sh" || exit 1
+        if command -v tar &>/dev/null; then
+            tar -C "${export_root}" -czf "${archive}" "${site_id}" || exit 1
+            chmod 600 "${archive}" || exit 1
+        fi
+    ) || return 1
     echo -e "${GREEN}[LAN]${NC} $(lan_text exported): ${export_dir}" >&2
     [[ -f "${archive}" ]] && echo -e "${GREEN}[LAN]${NC} $(lan_text archive): ${archive}" >&2
 }
 
 function handler_lan_export_all() {
-    local site_id
+    local site_id status=0
     while IFS= read -r site_id; do
-        [[ -n "${site_id}" ]] && handler_lan_export_site "${site_id}"
+        [[ -n "${site_id}" ]] || continue
+        handler_lan_export_site "${site_id}" || status=1
     done < <(echo "${SCRIPT_CONFIG}" | jq -r '.xray.lan.sites[]?.id')
+    return "${status}"
 }
