@@ -21,15 +21,17 @@ function xdns_tool() {
 }
 
 function read_mkcp_transport() {
-    local answer domain family addresses pid=0
+    local answer parsed_answer domain raw_domain family addresses pid=0
     unset 'CONFIG_DATA[xdns]'
-    log_config "$(t '.handler.xdns.prompt')" >&2
-    answer="$(read_line_or_abort)" || return 1
-    case "${answer,,}" in
-    n | '') return 0 ;;
-    y) ;;
-    *) log_error "$(t '.handler.xdns.invalid_choice')" >&2; return 1 ;;
-    esac
+    while true; do
+        log_config_prompt "$(t '.handler.xdns.prompt')"
+        answer="$(read_line_or_abort)" || return 1
+        if parsed_answer="$(parse_yes_no "${answer}" n)"; then
+            break
+        fi
+        log_tip "$(t '.handler.xdns.invalid_choice')" >&2
+    done
+    [[ "${parsed_answer}" == 'y' ]] || return 0
     if port_in_list 53 "$@"; then
         log_error "$(t '.handler.xdns.busy')" >&2
         return 1
@@ -44,25 +46,32 @@ function read_mkcp_transport() {
         log_error "$(t '.handler.xdns.busy')" >&2
         return 1
     fi
-    log_config "$(t '.handler.xdns.domain')" >&2
-    domain="$(read_line_or_abort)" || return 1
-    if ! domain="$(xdns_tool domain "${domain}")"; then
-        log_error "$(t '.handler.xdns.bad_domain')" >&2
-        return 1
-    fi
-    log_config "$(t '.handler.xdns.checking')" >&2
-    if ! probe_public_ip ||
-        ! family="$(xdns_tool delegation "${domain}" "${PUBLIC_IPV4}" "${PUBLIC_IPV6}")" ||
-        [[ "${family}" != 4 && "${family}" != 6 ]]; then
-        log_error "$(t '.handler.xdns.no_delegation')" >&2
-        return 1
-    fi
-    log_config "$(t '.handler.xdns.resolvers')" >&2
-    addresses="$(read_line_or_abort)" || return 1
-    if ! CONFIG_DATA['xdns']="$(xdns_tool options "${domain}" "${addresses}" "${family}")"; then
-        log_error "$(t '.handler.xdns.bad_resolver')" >&2
-        return 1
-    fi
+    while true; do
+        log_config_prompt "$(t '.handler.xdns.domain') ($(t '.handler.common.cancel_hint')): "
+        raw_domain="$(read_line_or_abort)" || return 1
+        [[ "${raw_domain}" == '0' || "${raw_domain}" == '!q' ]] && return 1
+        if ! domain="$(xdns_tool domain "${raw_domain}")"; then
+            log_tip "$(t '.handler.xdns.bad_domain')" >&2
+            continue
+        fi
+        log_config "$(t '.handler.xdns.checking')" >&2
+        if ! probe_public_ip ||
+            ! family="$(xdns_tool delegation "${domain}" "${PUBLIC_IPV4}" "${PUBLIC_IPV6}")" ||
+            [[ "${family}" != 4 && "${family}" != 6 ]]; then
+            log_tip "$(t '.handler.xdns.no_delegation')" >&2
+            continue
+        fi
+        break
+    done
+    while true; do
+        log_config_prompt "$(t '.handler.xdns.resolvers') ($(t '.handler.common.cancel_hint')): "
+        addresses="$(read_line_or_abort)" || return 1
+        [[ "${addresses}" == '0' || "${addresses}" == '!q' ]] && return 1
+        if CONFIG_DATA['xdns']="$(xdns_tool options "${domain}" "${addresses}" "${family}")"; then
+            break
+        fi
+        log_tip "$(t '.handler.xdns.bad_resolver')" >&2
+    done
     if jq -e 'any(.resolvers[]; startswith("tcp://"))' <<<"${CONFIG_DATA[xdns]}" >/dev/null; then
         log_warn "$(t '.handler.xdns.tcp_warning')" >&2
     fi
@@ -99,7 +108,7 @@ function xdns_authorize_version() {
     fi
     log_warn "Xray v${version} $(t '.handler.xdns.risk')" >&2
     [[ "${interactive}" == y ]] || return 1
-    log_config "$(t '.handler.xdns.accept')" >&2
+    log_config_prompt "$(t '.handler.xdns.accept') "
     answer="$(read_line_or_abort)" || return 1
     [[ "${answer}" == YES ]] || return 1
     SCRIPT_CONFIG="$(jq --arg version "v${version}" '.xray.xdnsRiskAcceptedVersion = $version' <<<"${SCRIPT_CONFIG}")" || return 1

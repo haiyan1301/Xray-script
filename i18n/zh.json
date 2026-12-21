@@ -27,7 +27,8 @@
     "install_busy": "已有协议安装或重配任务正在运行",
     "post_install_cleanup_fail": "安装已成功，但恢复日志未能清理，已保留在：",
     "share_after_install_fail": "安装已成功，但分享链接生成失败，请稍后从分享菜单重试",
-    "tty_required": "当前不是交互式终端，主菜单无法获取选择。请在交互式终端中运行。"
+    "tty_required": "当前不是交互式终端，主菜单无法获取选择。请在交互式终端中运行。",
+    "xray_not_installed": "Xray 尚未安装，请先选择「1. 安装或重装节点」或「2. 仅更新 Xray 内核」"
   },
   "menu": {
     "choose": "请选择操作",
@@ -40,7 +41,13 @@
       "enabled": "已启用",
       "disabled": "未启动",
       "warp_abnormal": "已启用（容器异常）",
-      "warp_orphan": "未启动（检测到遗留容器）"
+      "warp_orphan": "未启动（检测到遗留容器）",
+      "running": "运行中",
+      "stopped": "已停止",
+      "relay_all": "全流量",
+      "relay_domains": "按域名",
+      "nodes_suffix": "个节点",
+      "sites_suffix": "个地点"
     },
     "index": {
       "description": "Xray 管理脚本",
@@ -57,13 +64,6 @@
       "option8": "信息统计",
       "option9": "管理配置",
       "option0": "退出"
-    },
-    "full_installation": {
-      "title": "安装流程",
-      "option1": "一键安装",
-      "option2": "自定义配置",
-      "info1": "稳定版, Vision+Reality, 屏蔽 bt, cn, 广告, 开启 geodata 自动更新",
-      "info2": "自选版本,自选配置"
     },
     "xray_version": {
       "title": "选择 Xray 内核版本",
@@ -94,19 +94,7 @@
       "option0": "取消",
       "note_hy2": "提示：HY2 使用 UDP，需要域名证书、IP 证书或自定义证书。",
       "note_web": "提示：SNI 使用 Nginx；CDN 可选择 Nginx 或 Xray 直接 TLS 低资源模式。",
-      "note_multi": "提示：多节点模式不包含 CDN/SNI。",
-      "info1": "mKCP 牺牲带宽来降低延迟。传输同样的内容，mKCP 一般比 TCP 消耗更多的流量",
-      "info2": "XTLS(Vision) 解决 TLS in TLS 问题",
-      "info3": "XHTTP 全场景通吃的时代正式到来(详情: https://github.com/XTLS/Xray-core/discussions/4113    )",
-      "info3_1": "XHTTP 默认有多路复用，延迟比 Vision 低但多线程测速不如它",
-      "info3_2": "此外 v2rayN&G 客户端有全局 mux.cool 设置，用 XHTTP 前记得关闭，不然连不上新版 Xray 服务端",
-      "info4": "VLESS 替换为 Trojan",
-      "info5": "利用 VLESS+Vision+REALITY 回落 VLESS+XHTTP 共用 443 端口",
-      "info6": "通过 Nginx 的 SNI 分流共用 443 端口，实现 REALITY 直连与过 CDN 共存",
-      "info7": "仅启用 CDN（XHTTP over TLS），不包含 REALITY 直连",
-      "info8": "Hysteria2 基于 QUIC(UDP) 协议，高性能低延迟，需要 TLS 证书(域名/IP)",
-      "info9": "Shadowsocks 2022 是最经典的新一代 Shadowsocks 协议，高安全性，使用预共享密钥 (PSK)",
-      "info10": "一次生成多个节点，可为每个节点选择协议、端口和相关参数"
+      "note_multi": "提示：多节点模式不包含 CDN/SNI。"
     },
     "web_config": {
       "title": "选择伪装站点内容（仅 CDN/SNI）",
@@ -161,7 +149,9 @@
       "info7": "(需要开启 WARP)添加关于 ip 的 WARP 分流, 相关分流添加在 ruleTag 为 warp-ip 中",
       "info8": "(需要开启 WARP)添加关于 domain 的 WARP 分流, 相关分流添加在 ruleTag 为 warp-domain 中",
       "option7": "出站中转",
-      "info9": "管理中转节点、全流量或域名策略；支持导入节点分享链接"
+      "info9": "管理中转节点、全流量或域名策略；支持导入节点分享链接",
+      "option8": "查看 / 删除自定义分流规则",
+      "info10": "查看已保存的 block/warp 自定义规则及默认拦截状态，支持单条删除或全部清空"
     },
     "sni_config": {
       "title": "SNI 配置",
@@ -209,7 +199,9 @@
       "option5": "导出地点端部署包",
       "option6": "禁用异地组网",
       "info": "首版支持 Linux、IPv4、不重叠私网网段；只路由声明的远端网段，不修改默认路由"
-    }
+    },
+    "back": "返回上级",
+    "press_enter": "按回车键返回菜单..."
   },
   "handler": {
     "script": {
@@ -318,7 +310,8 @@
       "start_fail": "Nginx 服务启动失败",
       "restart_fail": "Nginx 服务重启失败",
       "enable_fail": "设置 Nginx 服务开机自启失败",
-      "active_fail": "Nginx 服务未进入运行状态"
+      "active_fail": "Nginx 服务未进入运行状态",
+      "install_mode_cancel": "取消本次安装"
     },
     "gh_proxy": {
       "prompt": "是否在中国大陆，使用 GitHub 加速下载 [y/N]: ",
@@ -425,10 +418,14 @@
       "unverified": "无法验证证书链或 TLS 1.3 记录，已停止安装。请检查网络、证书及 SNI。",
       "invalid": "无法完成 ML-DSA-65 检查，已停止安装。请检查 target、serverNames 和脚本文件。",
       "checked": "ML-DSA-65 检查通过，共验证 {count} 组 target 与 SNI。",
-      "prompt": "是否启用 ML-DSA-65 后量子签名验证？(y/N, 默认: N)",
+      "prompt": "是否启用 ML-DSA-65 后量子签名验证 [y/N]: ",
       "generating": "正在生成 ML-DSA-65 后量子密钥对...",
       "generate_fail": "无法生成完整的 ML-DSA-65 密钥对，原配置未被修改",
-      "generated": "ML-DSA-65 密钥对已生成"
+      "generated": "ML-DSA-65 密钥对已生成",
+      "recover_prompt": "请选择处理方式:",
+      "recover_change_target": "更换 REALITY target 域名并重新检查",
+      "recover_disable": "关闭 ML-DSA-65 并继续安装",
+      "recover_disabled": "已关闭 ML-DSA-65，继续执行安装。"
     },
     "reverse": {
       "enabled": "反向代理已启用",
@@ -471,13 +468,18 @@
       "status_port": "Hub 端口",
       "status_server": "Hub 地址",
       "status_sites": "地点数量",
-      "remove_prompt": "请输入要删除的地点 ID: ",
+      "remove_prompt": "请输入要删除的地点编号或 ID（0 取消）: ",
       "site_not_found": "地点不存在",
       "site_removed": "地点已删除",
-      "no_sites": "没有可导出的地点",
-      "export_prompt": "请输入要导出的地点 ID: ",
+      "no_sites": "当前没有任何地点",
+      "export_prompt": "请输入要导出的地点编号或 ID（0 取消）: ",
       "exported": "地点端部署目录",
-      "archive": "地点端压缩包"
+      "archive": "地点端压缩包",
+      "mode_invalid": "无效模式，请输入 1 或 2",
+      "interface_invalid": "网卡接口名格式无效（例如 eth1 / br0）",
+      "remove_last_warning": "警告：这是最后一个地点，删除后将自动关闭整个异地组网服务。",
+      "remove_confirm": "确认删除地点 {site}？[y/N]: ",
+      "remove_cancelled": "已取消删除地点"
     },
     "docker_unavailable": "Docker 服务未运行，请先启动 Docker（systemctl start docker）",
     "docker_start_fail": "尝试启动 Docker 服务失败",
@@ -490,7 +492,7 @@
       "mode": "模式",
       "saved": "中转设置已应用。",
       "config_unavailable": "无法读取当前 Xray 配置，操作已中止。",
-      "edit_hint": "编辑：回车保留原值，输入 - 清空可选项；认证信息不回显。",
+      "edit_hint": "编辑：回车保留原值，输入 - 清空可选项，输入 !q 取消；认证信息不回显。",
       "invalid_node": "中转节点无效，请检查 IP、端口、协议参数，以及是否回指本机 Xray 监听端口。",
       "active_delete": "此节点正在使用，请先切换节点或关闭中转，再删除。",
       "confirm_delete": "删除此节点？[y/N]",
@@ -503,7 +505,7 @@
       "udp_fail": "UDP DNS 代理请求失败或超时（1.1.1.1:53），请检查节点的 UDP 支持与防火墙。",
       "udp_unknown": "未找到 python3，无法测试 UDP，当前结果为未知。",
       "udp_scope": "UDP 测试只验证 DNS 端口，不代表所有 UDP 端口可用；Vision 的 UDP 443 行为取决于 flow。",
-      "mode_prompt": "策略 [1=全流量，2=按域名]：",
+      "mode_prompt": "策略 [1=全流量，2=按域名，0=取消]：",
       "domains_prompt": "请输入域名（逗号或换行分隔，空行结束）；example.com 匹配子域名，full:api.example.com 精确匹配。",
       "invalid_domains": "域名列表无效，未应用。",
       "preview": "即将应用的节点（认证信息已隐藏）：",
@@ -513,12 +515,43 @@
       "choose": "请选择：",
       "import_requirements": "导入分享链接需要 python3。",
       "invalid_link": "分享链接无效或不受支持，未保存（不支持 CDN 或 Fallback 组合）。",
-      "imported_edit": "此节点来自分享链接 [1=重命名，2=替换分享链接]："
+      "imported_edit": "此节点来自分享链接 [1=重命名，2=替换分享链接]：",
+      "retry_prompt": "重新填写该节点？[Y/n]"
+    },
+    "common": {
+      "cancel_hint": "输入 0 或 !q 取消",
+      "retry_or_cancel": "请重新输入，或输入 !q 取消当前操作。"
+    },
+    "routing_manage": {
+      "title": "管理自定义分流规则",
+      "default_blocks": "默认拦截开关",
+      "empty": "当前没有已保存的自定义分流规则",
+      "action_delete": "删除单条规则项",
+      "action_clear": "清空全部自定义规则",
+      "delete_prompt": "请输入要删除的规则序号",
+      "deleted": "已删除规则项",
+      "clear_confirm": "确认清空全部自定义分流规则（不影响默认 BT/CN/AD 开关）",
+      "clear_cancelled": "已取消清空操作",
+      "cleared": "已清空全部自定义分流规则"
+    },
+    "summary": {
+      "title": "安装配置摘要",
+      "protocol": "协议模式",
+      "nodes": "节点数量",
+      "port": "监听端口",
+      "cdn_backend": "CDN 回源后端",
+      "web_backend": "伪装站点",
+      "nginx_mode": "Nginx 安装方式",
+      "default_blocks": "默认拦截",
+      "custom_rules": "自定义规则",
+      "custom_rules_reset": "将清空已有自定义规则",
+      "confirm": "确认开始安装并应用上述配置",
+      "cancelled": "已取消安装，未做任何改动。"
     }
   },
   "read": {
     "version": "自选版本(e.g. v1.0.0): ",
-    "rules": "是否重置路由规则 [y/N] ",
+    "rules": "检测到已有自定义分流规则，是否清空重置 [y/N] ",
     "block_bt": "是否开启 bittorrent 屏蔽 [Y/n] ",
     "block_cn": "是否开启国内 ip 屏蔽 [Y/n] ",
     "block_ad": "是否开启广告屏蔽 [Y/n] ",
@@ -563,7 +596,10 @@
       "username": "SOCKS5 用户名（留空表示无认证，不回显）：",
       "password": "SOCKS5 密码（不回显）：",
       "shareLink": "粘贴单个节点分享链接（不回显）："
-    }
+    },
+    "yes_no_invalid": "输入无效，请输入 y/yes 或 n/no（直接回车采用默认值）",
+    "route_ip_invalid": "IP/CIDR/geoip 规则格式无效（示例：1.1.1.1、10.0.0.0/8、geoip:cn）",
+    "route_domain_invalid": "域名规则格式无效（示例：example.com、domain:google.com、geosite:cn；请勿包含 http://）"
   },
   "share": {
     "xdns_json": "XDNS 客户端 JSON（含凭据，请妥善保管）",

@@ -172,12 +172,48 @@ declare LANG_PARAM=''
 # 本次调用的原始参数（数组，保留空格与特殊字符）；自更新重启时原样转交。
 declare -a ORIGINAL_ARGS=()
 
+declare SHOW_HELP=0
+declare EFFECTIVE_LANG='zh'
+
 # =============================================================================
 # 函数名称: show_help
-# 功能描述: 显示脚本帮助信息。
+# 功能描述: 显示脚本帮助信息（遵循 --lang / 配置语言）。
 # =============================================================================
 function show_help() {
-    cat <<EOF
+    if [[ "${EFFECTIVE_LANG}" == 'en' ]]; then
+        cat <<EOF
+Usage: bash $0 [options]
+
+Options:
+  --vision       Install Vision + REALITY
+  --xhttp        Install XHTTP + REALITY
+  --trojan       Install Trojan + XHTTP + REALITY
+  --fallback     Install Vision fallback to XHTTP
+  --hy2          Install Hysteria2
+  --ss2022       Install Shadowsocks 2022
+  --mkcp         Install encrypted mKCP (seed or XDNS)
+  --xdns-json    Export configured XDNS client JSON only
+  --cdn          Install standalone CDN mode
+  --sni          Install combined SNI mode
+  --multi        Install multi-node configuration
+  --lan          Manage virtual LAN
+  --lang=<code>  Set language (zh/en/auto)
+  -d <path>      Custom install directory
+  --help         Show this help message
+  --version      Show version
+
+Examples:
+  bash $0                    # Launch interactive menu
+  bash $0 --vision           # Install Vision
+  bash $0 --hy2              # Install Hysteria2
+  bash $0 --cdn              # Install standalone CDN mode
+  bash $0 --multi            # Configure multiple nodes
+  bash $0 --lan              # Manage virtual LAN
+  bash $0 --lang=en          # Use English UI
+  bash $0 -d /opt/xray       # Install into custom directory
+EOF
+    else
+        cat <<EOF
 用法: bash $0 [选项]
 
 选项:
@@ -208,6 +244,7 @@ function show_help() {
   bash $0 --lang=en          # 使用英文界面
   bash $0 -d /opt/xray       # 安装到自定义目录
 EOF
+    fi
     exit 0
 }
 
@@ -238,7 +275,7 @@ function parse_args() {
             shift
             ;;
         --help)
-            show_help
+            SHOW_HELP=1
             ;;
         --version)
             echo "Xray-script ${SCRIPT_VERSION}"
@@ -274,6 +311,7 @@ function load_i18n() {
         lang="${lang%%_*}"
         [[ "${lang,,}" == 'zh' ]] && lang='zh' || lang='en'
     fi
+    [[ "${lang}" == 'en' ]] && EFFECTIVE_LANG='en' || EFFECTIVE_LANG='zh'
 
     # 如果语言设置为 "en"，则加载英文提示信息
     if [[ "$lang" == "en" ]]; then
@@ -286,7 +324,7 @@ function load_i18n() {
             ['centos']="Not supported OS, please change to CentOS ${MIN_CENTOS}+ and try again."
             ['tip']='Update Notice'
             ['new']='A new version of the script is available. Do you want to update?'
-            ['now']='Update now? [Y/n]'
+            ['now']='Update now? [Y/n] '
             ['promptly']='Please update the script promptly.'
             ['completed']='Update completed'
             ['download']='Downloading'
@@ -972,6 +1010,7 @@ function main() {
     parse_args "$@"
     # 加载国际化数据
     load_i18n
+    [[ "${SHOW_HELP}" -eq 1 ]] && show_help
 
     # 检查是否以 root 权限运行
     [[ $EUID -ne 0 ]] && _error "${I18N_DATA['root']}"
@@ -1057,8 +1096,11 @@ function main() {
         # 如果语言未设置且未通过命令行指定，则运行菜单脚本选择语言
         bash "${CORE_DIR}/menu.sh" '--language'
         case $? in
-        2) LANG_PARAM="en" ;;     # 选择英文
-        0 | 1) LANG_PARAM="zh" ;; # 选择中文（0 = 直接回车取默认项）
+        1) LANG_PARAM="zh" ;; # 选择中文（空回车由 menu.sh 返回 1）
+        2) LANG_PARAM="en" ;; # 选择英文
+        0)
+            exit 0
+            ;;
         *)
             # 255 = 菜单在 EOF / 超时下没拿到输入（见 get_choose）。不能当成「选了默认
             # 中文」：首次安装会在用户完全没参与的情况下定下语言并继续装下去。
