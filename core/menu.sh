@@ -264,7 +264,7 @@ function menu_config() {
         option_key="$(_config_menu_action_option_key "${action}")"
         label="$(t ".${CUR_FILE}.config_management.${option_key}")"
         if [[ "${action}" == 'geodata_cron' ]]; then
-            label="${label} $(_cron_status_tag "${PROJECT_ROOT}/service/geodata.sh")"
+            label="${label} $(_cron_status_tag "${PROJECT_ROOT}/tool/geodata.sh")"
         fi
         echo -e "${GREEN}${idx}.${NC} ${label}"
         idx=$((idx + 1))
