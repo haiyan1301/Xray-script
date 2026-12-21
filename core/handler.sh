@@ -1202,12 +1202,12 @@ function validate_feature_port_conflict() {
 
     local conflict=''
     if [[ "${role}" != 'lan' ]] &&
-        jq -e --argjson port "${port}" '(.xray.lan.enabled // 0) == 1 and ((.xray.lan.port // 0) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        jq -e --argjson port "${port}" '((.xray.lan.enabled // 0) | tonumber?) == 1 and ((.xray.lan.port // 0) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
         conflict='LAN'
     elif [[ "${role}" != 'reverse' ]] &&
-        jq -e --argjson port "${port}" '(.xray.reverse // 0) == 1 and ((.xray.reversePort // 8443) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        jq -e --argjson port "${port}" '((.xray.reverse // 0) | tonumber?) == 1 and ((.xray.reversePort // 8443) | tonumber?) == $port' <<<"${SCRIPT_CONFIG}" >/dev/null; then
         conflict='Reverse'
-    elif [[ "${role}" == 'reverse' ]]; then
+    elif [[ "${role}" == 'reverse' || "${role}" == 'lan' ]]; then
         local active_tag active_port node_tag
         active_tag="$(jq -r '.xray.tag // ""' <<<"${SCRIPT_CONFIG}")" || return 1
         if [[ "${active_tag,,}" == 'multi' ]]; then
@@ -6064,6 +6064,7 @@ function handler_purge() {
     fi
     sync
     SCRIPT_CONFIG="${updated_config}"
+    rm -rf -- "${SCRIPT_CONFIG_DIR}/lan"
 
     # Xray 已卸载成功：顺带清理 WARP 容器、镜像与注册数据。WARP 清理失败只告警，
     # 不改变本次卸载的结论（否则用户会误以为整个卸载失败而重试）。
