@@ -25,6 +25,7 @@ DISCONNECTED_LIMIT=3
 
 warp_svc_pid=''
 forwarding_pid=''
+sleep_pid=''
 preserve_registration=0
 
 # 统一日志入口：容器内没有 lib/log.sh，直接写 stderr 供 docker logs 查看。
@@ -51,12 +52,12 @@ function cleanup() {
     local child_pid
     trap - EXIT HUP INT TERM
     rm -f -- "${WARP_READY_FILE}" 2>/dev/null || true
-    for child_pid in "${forwarding_pid}" "${warp_svc_pid}"; do
+    for child_pid in "${sleep_pid}" "${forwarding_pid}" "${warp_svc_pid}"; do
         [[ -z "${child_pid}" ]] || kill "${child_pid}" 2>/dev/null || true
     done
     for ((cleanup_attempt = 0; cleanup_attempt < 20; cleanup_attempt++)); do
         live_child=0
-        for child_pid in "${forwarding_pid}" "${warp_svc_pid}"; do
+        for child_pid in "${sleep_pid}" "${forwarding_pid}" "${warp_svc_pid}"; do
             if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then
                 live_child=1
             fi
@@ -64,7 +65,7 @@ function cleanup() {
         [[ "${live_child}" -eq 1 ]] || break
         sleep 0.1
     done
-    for child_pid in "${forwarding_pid}" "${warp_svc_pid}"; do
+    for child_pid in "${sleep_pid}" "${forwarding_pid}" "${warp_svc_pid}"; do
         [[ -z "${child_pid}" ]] || kill -KILL "${child_pid}" 2>/dev/null || true
     done
     wait 2>/dev/null || true
@@ -270,7 +271,10 @@ function supervise() {
     mark_ready
     log_info "Cloudflare WARP is ready (${WARP_READY_FILE})"
     while :; do
-        sleep "${WARP_MONITOR_INTERVAL}"
+        sleep "${WARP_MONITOR_INTERVAL}" &
+        sleep_pid=$!
+        wait "${sleep_pid}" 2>/dev/null || true
+        sleep_pid=''
         check_children
         if status_connected && probe_proxy_port && probe_forward_port; then
             if (( disconnected_count > 0 )); then

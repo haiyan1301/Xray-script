@@ -11,7 +11,7 @@ apidata() {
     if [[ "${1:-}" == "reset" ]]; then
         args+=(-reset=true)
     fi
-    "${_XRAY}" api statsquery "--server=${_APISERVER}" "${args[@]}" |
+    "${_XRAY}" api statsquery "--server=${_APISERVER}" ${args[@]+"${args[@]}"} |
         jq -r '
             (.stat // [])[] |
             (.name | split(">>>")) as $parts |

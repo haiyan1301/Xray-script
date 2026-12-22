@@ -34,6 +34,34 @@ def read_address(sock, atyp):
     raise OSError("Invalid SOCKS address type")
 
 
+def probe_target(datagram, atyp, addr_bytes):
+    identifier = secrets.token_bytes(2)
+    query = identifier + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    query += b"\x07example\x03com\x00\x00\x01\x00\x01"
+    packet = b"\x00\x00\x00" + bytes([atyp]) + addr_bytes
+    packet += struct.pack("!H", 53) + query
+    datagram.send(packet)
+    reply = datagram.recv(65535)
+    if len(reply) < 10 or reply[:3] != b"\x00\x00\x00":
+        raise OSError("Invalid UDP envelope")
+    if reply[3] == 1:
+        offset = 8
+    elif reply[3] == 4:
+        offset = 20
+    elif reply[3] == 3:
+        offset = 5 + reply[4]
+    else:
+        raise OSError("Invalid UDP source")
+    if len(reply) < offset + 2 or struct.unpack("!H", reply[offset:offset + 2])[0] != 53:
+        raise OSError("Invalid UDP source port")
+    response = reply[offset + 2:]
+    if len(response) < 12 or response[:2] != identifier:
+        raise OSError("Invalid DNS response")
+    flags, _, answers = struct.unpack("!HHH", response[2:8])
+    if not flags & 0x8000 or flags & 0x000F or not answers:
+        raise OSError("DNS request did not succeed")
+
+
 def probe(port):
     with socket.create_connection(("127.0.0.1", port), timeout=4) as control:
         control.settimeout(4)
@@ -52,38 +80,25 @@ def probe(port):
         except ValueError:
             pass
         family = socket.AF_INET6 if ":" in relay_address else socket.AF_INET
-        with socket.socket(family, socket.SOCK_DGRAM) as datagram:
-            datagram.settimeout(5)
-            identifier = secrets.token_bytes(2)
-            query = identifier + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-            query += b"\x07example\x03com\x00\x00\x01\x00\x01"
-            packet = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1")
-            packet += struct.pack("!H", 53) + query
-            datagram.connect((relay_address, relay_port))
-            datagram.send(packet)
-            reply = datagram.recv(65535)
-            if len(reply) < 10 or reply[:3] != b"\x00\x00\x00":
-                raise OSError("Invalid UDP envelope")
-            if reply[3] == 1:
-                offset = 8
-            elif reply[3] == 4:
-                offset = 20
-            elif reply[3] == 3:
-                offset = 5 + reply[4]
-            else:
-                raise OSError("Invalid UDP source")
-            if len(reply) < offset + 2 or struct.unpack("!H", reply[offset:offset + 2])[0] != 53:
-                raise OSError("Invalid UDP source port")
-            response = reply[offset + 2:]
-            if len(response) < 12 or response[:2] != identifier:
-                raise OSError("Invalid DNS response")
-            flags, _, answers = struct.unpack("!HHH", response[2:8])
-            if not flags & 0x8000 or flags & 0x000F or not answers:
-                raise OSError("DNS request did not succeed")
+        targets = (
+            (1, socket.inet_pton(socket.AF_INET, "1.1.1.1")),
+            (4, socket.inet_pton(socket.AF_INET6, "2606:4700:4700::1111")),
+        )
+        last_error = None
+        for target_atyp, addr_bytes in targets:
+            with socket.socket(family, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(4)
+                datagram.connect((relay_address, relay_port))
+                try:
+                    probe_target(datagram, target_atyp, addr_bytes)
+                    return
+                except OSError as exc:
+                    last_error = exc
+        raise last_error or OSError("UDP probe failed")
 
 
 if __name__ == "__main__":
-    signal.alarm(12)
+    signal.alarm(14)
     try:
         port_number = int(sys.argv[1])
         if not 1 <= port_number <= 65535:

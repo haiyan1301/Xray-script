@@ -229,11 +229,15 @@ function _warp_container_state() {
 # =============================================================================
 function _warp_container_matches_image() {
     local container_name="${1:-${WARP_NAME}}"
-    local container_image='' image_id=''
+    local container_image='' image_id='' expected_hash='' current_label=''
 
     container_image="$(docker inspect --format='{{.Image}}' "${container_name}" 2>/dev/null)" || return 1
     image_id="$(_warp_image_id)" || return 1
-    [[ -n "${container_image}" && "${container_image}" == "${image_id}" ]]
+    [[ -n "${container_image}" && "${container_image}" == "${image_id}" ]] || return 1
+    if expected_hash="$(warp_assets_hash)"; then
+        current_label="$(_warp_image_assets_label)" || return 1
+        [[ "${current_label}" == "${expected_hash}" ]] || return 1
+    fi
 }
 
 # =============================================================================
@@ -257,8 +261,9 @@ function _warp_container_uses_image() {
 
 # =============================================================================
 # 函数名称: _warp_container_has_expected_runtime
-# 功能描述: 检查容器运行时配置是否符合当前契约：镜像 ID 与 latest 一致、
-#           重启策略为 unless-stopped、40001/tcp 只发布在 127.0.0.1:40001。
+# 功能描述: 检查容器运行时配置是否符合当前契约：镜像 ID 与 latest（及当前资产指纹）一致、
+#           运行中容器重启策略为 unless-stopped（已停止容器允许 disable_warp 设定的 no）、
+#           40001/tcp 只发布在 127.0.0.1:40001。
 #           任一项不符都意味着需要「保留 WARP_DIR 重建容器」才能让修复生效。
 # 参数:
 #   $1: 容器名（默认 WARP_NAME）
@@ -267,11 +272,19 @@ function _warp_container_uses_image() {
 # shellcheck disable=SC2120 # 可选参数 $1 仅用于测试/复用，生产调用方不传参
 function _warp_container_has_expected_runtime() {
     local container_name="${1:-${WARP_NAME}}"
-    local restart_policy='' port_bindings=''
+    local container_status='' restart_policy='' port_bindings=''
 
     _warp_container_matches_image "${container_name}" || return 1
+    container_status="$(docker inspect --format='{{.State.Status}}' "${container_name}" 2>/dev/null)" || return 1
     restart_policy="$(docker inspect --format='{{.HostConfig.RestartPolicy.Name}}' "${container_name}" 2>/dev/null)" || return 1
-    [[ "${restart_policy}" == 'unless-stopped' ]] || return 1
+    case "${container_status}" in
+    exited | created)
+        [[ "${restart_policy}" == 'unless-stopped' || "${restart_policy}" == 'no' ]] || return 1
+        ;;
+    *)
+        [[ "${restart_policy}" == 'unless-stopped' ]] || return 1
+        ;;
+    esac
     port_bindings="$(docker inspect --format='{{json .HostConfig.PortBindings}}' "${container_name}" 2>/dev/null)" || return 1
     [[ -n "${port_bindings}" && "${port_bindings}" != 'null' ]] || return 1
     printf '%s\n' "${port_bindings}" | jq -er --arg host "${WARP_HOST}" --arg port "${WARP_PORT}" '
@@ -1080,11 +1093,17 @@ function commit_warp_reset() {
 #   $2: 主容器名
 # 返回值: 0-已安装 1-未安装
 # =============================================================================
+function cloudreve_container_present() {
+    local container="$1" names=''
+    names="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" || return 2
+    grep -Fxq -- "${container}" <<<"${names}"
+}
+
 function cloudreve_installed() {
     local dir="$1"
     local container="$2"
     [[ -f "${dir}/docker-compose.yaml" ]] && return 0
-    docker ps -a --format "{{.Names}}" | grep -q "^${container}\$"
+    cloudreve_container_present "${container}"
 }
 
 # =============================================================================
@@ -1100,8 +1119,57 @@ function cloudreve_installed() {
 function cloudreve_project_present() {
     local dir="$1"
     local container="$2"
+    local project='' cids=''
     [[ -d "${dir}" ]] && return 0
-    docker ps -a --format "{{.Names}}" | grep -q "^${container}\$"
+    cloudreve_container_present "${container}" && return 0
+    cids="$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=${dir}" 2>/dev/null)" &&
+        [[ -n "${cids}" ]] && return 0
+    shift 2
+    project="$(basename -- "${dir}")"
+    local vol='' vols=''
+    for vol in "$@"; do
+        vols="$(docker volume ls -q \
+            --filter "label=com.docker.compose.project=${project}" \
+            --filter "label=com.docker.compose.volume=${vol}" 2>/dev/null)" &&
+            [[ -n "${vols}" ]] && return 0
+    done
+    return 1
+}
+
+function cloudreve_purge_orphans() {
+    local dir="$1"
+    local main_container="$2"
+    shift 2
+    local project='' status=0 cid='' vol='' vname=''
+    local -a cids=()
+    project="$(basename -- "${dir}")"
+
+    while IFS= read -r cid; do
+        [[ -n "${cid}" ]] && cids+=("${cid}")
+    done < <(docker ps -aq --filter "label=com.docker.compose.project.working_dir=${dir}" 2>/dev/null)
+    if cloudreve_container_present "${main_container}"; then
+        cids+=("${main_container}")
+    fi
+    if [[ "${#cids[@]}" -gt 0 ]]; then
+        docker rm -f "${cids[@]}" >/dev/null 2>&1 || status=1
+    fi
+    for vol in "$@"; do
+        while IFS= read -r vname; do
+            [[ -n "${vname}" ]] || continue
+            docker volume rm -f "${vname}" >/dev/null 2>&1 || status=1
+        done < <(docker volume ls -q \
+            --filter "label=com.docker.compose.project=${project}" \
+            --filter "label=com.docker.compose.volume=${vol}" 2>/dev/null)
+    done
+    return "${status}"
+}
+
+function cloudreve_rollback_failed_install() {
+    local dir="$1"
+    if [[ -f "${dir}/docker-compose.yaml" ]]; then
+        (cd -- "${dir}" && docker compose down -v >/dev/null 2>&1) || true
+        rm -f -- "${dir}/docker-compose.yaml" || true
+    fi
 }
 
 # =============================================================================
@@ -1161,6 +1229,7 @@ function wait_container_running() {
 # 返回值: 无 (执行安装和启动过程)
 # =============================================================================
 function install_cloudreve_v3() {
+    docker info >/dev/null 2>&1 || return 1
     # 已装过就跳过：容器（含已停止）或 compose 文件存在都算已安装。
     if ! cloudreve_installed "${CLOUDREVE_V3_DIR}" 'cloudreve_v3'; then
         # 打印创建目录的信息
@@ -1172,10 +1241,10 @@ function install_cloudreve_v3() {
             touch "${CLOUDREVE_V3_DIR}/cloudreve.db" &&
             mkdir -vp ${CLOUDREVE_V3_DIR}/aria2/config &&
             mkdir -vp ${CLOUDREVE_V3_DIR}/data/aria2 &&
-            chmod -R 777 "${CLOUDREVE_V3_DIR}/data/aria2"
+            chmod -R 777 "${CLOUDREVE_V3_DIR}/data/aria2" || return 1
 
         # 将配置文件目录中的 docker-compose.yaml 复制到实际工作目录
-        cp "${CLOUDREVE_V3_YAML_DIR}/docker-compose.yaml" "${CLOUDREVE_V3_DIR}/docker-compose.yaml"
+        cp "${CLOUDREVE_V3_YAML_DIR}/docker-compose.yaml" "${CLOUDREVE_V3_DIR}/docker-compose.yaml" || return 1
         # 修改 docker-compose.yaml 中的服务名称
         sed -i "s|cloudreve:$|cloudreve_v3:|" "${CLOUDREVE_V3_DIR}/docker-compose.yaml"
         # 修改 docker-compose.yaml 中的容器名称
@@ -1187,13 +1256,16 @@ function install_cloudreve_v3() {
 
         # 打印启动服务的信息
         print_info "$(t '.docker.cloudreve_v3.start')"
-        # 切换到 Cloudreve v3 目录并启动服务；启动失败必须中止，否则会继续
-        # 打印一份并不存在的「初始管理员账户」。
-        cd "${CLOUDREVE_V3_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V3_DIR}"
-        docker compose up -d || print_error "$(t '.docker.cloudreve_v3.up_fail')"
-        # up -d 返回 0 只说明容器被启动了，不代表服务真的起来；容器崩溃重启时它照样返回 0。
-        # 必须等容器稳定运行，否则下面会打印一份空的「初始管理员账户」并把安装当成成功。
-        wait_container_running 'cloudreve_v3' || print_error "$(t '.docker.cloudreve_v3.up_fail')"
+        # 切换到 Cloudreve v3 目录并启动服务；启动失败必须中止并清理半成品，
+        # 避免残留 docker-compose.yaml 导致下次安装被误判为「已安装」。
+        cd "${CLOUDREVE_V3_DIR}" || {
+            cloudreve_rollback_failed_install "${CLOUDREVE_V3_DIR}"
+            print_error "Failed to enter directory: ${CLOUDREVE_V3_DIR}"
+        }
+        if ! docker compose up -d || ! wait_container_running 'cloudreve_v3'; then
+            cloudreve_rollback_failed_install "${CLOUDREVE_V3_DIR}"
+            print_error "$(t '.docker.cloudreve_v3.up_fail')"
+        fi
         # 获取并显示管理员账户信息
         get_cloudreve_v3_admin
         # 获取并显示 Aria2 Token
@@ -1245,8 +1317,10 @@ function get_aria2_token() {
 # 返回值: 无 (执行重置过程)
 # =============================================================================
 function reset_cloudreve_v3_admin() {
-    # 容器存在（含已停止）即可重置：用 docker ps 只看运行态会让「停止后再重置」静默无操作。
-    if docker ps -a --format "{{.Names}}" | grep -q "^cloudreve_v3\$"; then
+    docker info >/dev/null 2>&1 || return 1
+    # 已安装（compose 文件存在或容器存在，含 stop 之后容器已删除的状态）即可重置。
+    if cloudreve_installed "${CLOUDREVE_V3_DIR}" 'cloudreve_v3' &&
+        [[ -f "${CLOUDREVE_V3_DIR}/docker-compose.yaml" ]]; then
         # Cloudreve v3 没有官方的管理员重置命令，这里只能重建整个数据库：
         # 先把影响范围说清楚，再备份，避免用户以为只是改个密码。
         print_warn "$(t '.docker.cloudreve_v3.reset_scope')"
@@ -1294,13 +1368,12 @@ function reset_cloudreve_v3_admin() {
 # 返回值: 无 (执行卸载过程)
 # =============================================================================
 function purge_cloudreve_v3() {
-    # 项目还在（目录或容器）就卸载：stop 之后容器已被 compose down 删除，只看容器
+    docker info >/dev/null 2>&1 || return 1
+    # 项目还在（目录、容器或遗留卷）就卸载：stop 之后容器已被 compose down 删除，只看容器
     # 会让「停止后再卸载」静默什么都不做，目录和数据全部留在磁盘上。
-    if cloudreve_project_present "${CLOUDREVE_V3_DIR}" 'cloudreve_v3'; then
+    if cloudreve_project_present "${CLOUDREVE_V3_DIR}" 'cloudreve_v3' 'temp_data'; then
         # 打印彻底卸载的警告信息
         print_warn "$(t '.docker.cloudreve_v3.purge')"
-        # 只有 compose 文件还在才做 compose 操作：目录或文件被人删掉时 `docker compose
-        # down -v` 会直接报错退出，named volume 反而被留在 Docker 里。
         if [[ -f "${CLOUDREVE_V3_DIR}/docker-compose.yaml" ]]; then
             # 切换到 Cloudreve v3 目录
             cd "${CLOUDREVE_V3_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V3_DIR}"
@@ -1310,6 +1383,9 @@ function purge_cloudreve_v3() {
             docker compose down -v || print_error 'Failed to remove Cloudreve v3 containers and volumes; project files were retained.'
             # 切换到用户主目录
             cd "${HOME}" || print_error "Failed to enter directory: ${HOME}"
+        else
+            cloudreve_purge_orphans "${CLOUDREVE_V3_DIR}" 'cloudreve_v3' 'temp_data' ||
+                print_error 'Failed to remove Cloudreve v3 containers and volumes; project files were retained.'
         fi
         # 删除整个 Cloudreve v3 目录
         rm -rf "${CLOUDREVE_V3_DIR}"
@@ -1324,10 +1400,13 @@ function purge_cloudreve_v3() {
 # 返回值: 无 (执行启动过程)
 # =============================================================================
 function start_cloudreve_v3() {
+    docker info >/dev/null 2>&1 || return 1
+    local running_names=''
+    running_names="$(docker ps --format '{{.Names}}' 2>/dev/null)" || return 1
     # 检查名为 cloudreve_v3 的容器是否未在运行
-    if ! docker ps --format "{{.Names}}" | grep -q "^cloudreve_v3\$"; then
-        # 检查 Cloudreve v3 目录是否存在
-        if [[ -d "${CLOUDREVE_V3_DIR}" ]]; then
+    if ! grep -Fxq 'cloudreve_v3' <<<"${running_names}"; then
+        # 检查 Cloudreve v3 的 docker-compose.yaml 是否存在
+        if [[ -f "${CLOUDREVE_V3_DIR}/docker-compose.yaml" ]]; then
             # 打印启动服务的信息
             print_info "$(t '.docker.cloudreve_v3.start_service')"
             # 切换到 Cloudreve v3 目录并启动服务
@@ -1336,7 +1415,7 @@ function start_cloudreve_v3() {
             # 等容器稳定运行，别把「启动命令成功」当成「服务已就绪」
             wait_container_running 'cloudreve_v3' || print_error "$(t '.docker.cloudreve_v3.up_fail')"
         else
-            # 如果目录不存在，打印回退安装的信息
+            # 如果编排文件不存在，打印回退安装的信息
             print_info "$(t '.docker.cloudreve_v3.install_fallback')"
             # 调用安装函数
             install_cloudreve_v3
@@ -1351,16 +1430,24 @@ function start_cloudreve_v3() {
 # 返回值: 无 (执行停止过程)
 # =============================================================================
 function stop_cloudreve_v3() {
+    docker info >/dev/null 2>&1 || return 1
+    local presence=0
+    cloudreve_container_present 'cloudreve_v3' || presence=$?
+    [[ "${presence}" -ne 2 ]] || return 1
     # 容器存在（含已停止）就执行 compose down：`docker ps` 只看运行态会漏掉两种
     # 需要清理的情况——主容器已停止（容器与网络仍在）和主容器已退出但配套容器还在。
     # compose down 对已停止的项目是幂等的。
-    if docker ps -a --format "{{.Names}}" | grep -q "^cloudreve_v3\$"; then
+    if [[ "${presence}" -eq 0 ]]; then
         # 打印停止服务的警告信息
         print_warn "$(t '.docker.cloudreve_v3.stop')"
-        # 切换到 Cloudreve v3 目录
-        cd "${CLOUDREVE_V3_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V3_DIR}"
-        # 停止服务
-        docker compose down
+        if [[ -f "${CLOUDREVE_V3_DIR}/docker-compose.yaml" ]]; then
+            # 切换到 Cloudreve v3 目录
+            cd "${CLOUDREVE_V3_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V3_DIR}"
+            # 停止服务
+            docker compose down
+        else
+            cloudreve_purge_orphans "${CLOUDREVE_V3_DIR}" 'cloudreve_v3'
+        fi
     fi
 }
 
@@ -1372,14 +1459,15 @@ function stop_cloudreve_v3() {
 # 返回值: 无 (执行安装和启动过程)
 # =============================================================================
 function install_cloudreve_v4() {
+    docker info >/dev/null 2>&1 || return 1
     # 已装过就跳过：容器（含已停止）或 compose 文件存在都算已安装。
     if ! cloudreve_installed "${CLOUDREVE_V4_DIR}" 'cloudreve_v4'; then
         # 打印创建目录的信息
         print_info "$(t '.docker.cloudreve_v4.create_dir')"
         # 创建 Cloudreve v4 目录
-        mkdir -vp ${CLOUDREVE_V4_DIR}
+        mkdir -vp ${CLOUDREVE_V4_DIR} || return 1
         # 将配置文件目录中的 docker-compose.yaml 复制到实际工作目录
-        cp "${CLOUDREVE_V4_YAML_DIR}/docker-compose.yaml" "${CLOUDREVE_V4_DIR}/docker-compose.yaml"
+        cp "${CLOUDREVE_V4_YAML_DIR}/docker-compose.yaml" "${CLOUDREVE_V4_DIR}/docker-compose.yaml" || return 1
         # 修改 docker-compose.yaml 中的服务名称
         sed -i "s|cloudreve:$|cloudreve_v4:|" "${CLOUDREVE_V4_DIR}/docker-compose.yaml"
         # 修改 docker-compose.yaml 中的容器名称
@@ -1387,11 +1475,15 @@ function install_cloudreve_v4() {
 
         # 打印启动服务的信息
         print_info "$(t '.docker.cloudreve_v4.start')"
-        # 切换到 Cloudreve v4 目录并启动服务
-        cd "${CLOUDREVE_V4_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V4_DIR}"
-        docker compose up -d || print_error "$(t '.docker.cloudreve_v4.up_fail')"
-        # 同 install_cloudreve_v3：等容器稳定运行，别把「启动命令成功」当成「服务已就绪」
-        wait_container_running 'cloudreve_v4' || print_error "$(t '.docker.cloudreve_v4.up_fail')"
+        # 切换到 Cloudreve v4 目录并启动服务；失败时清理半成品避免阻塞重试
+        cd "${CLOUDREVE_V4_DIR}" || {
+            cloudreve_rollback_failed_install "${CLOUDREVE_V4_DIR}"
+            print_error "Failed to enter directory: ${CLOUDREVE_V4_DIR}"
+        }
+        if ! docker compose up -d || ! wait_container_running 'cloudreve_v4'; then
+            cloudreve_rollback_failed_install "${CLOUDREVE_V4_DIR}"
+            print_error "$(t '.docker.cloudreve_v4.up_fail')"
+        fi
     else
         # 跳过也要说一声，理由同 install_cloudreve_v3。
         print_info "$(t '.docker.cloudreve_v4.already_installed')"
@@ -1406,8 +1498,9 @@ function install_cloudreve_v4() {
 # 返回值: 无 (执行更新过程)
 # =============================================================================
 function update_cloudreve_v4() {
-    # 项目还在（目录或容器）就更新：拉取新镜像后 up -d 会顺带把服务拉起来。
-    if cloudreve_project_present "${CLOUDREVE_V4_DIR}" 'cloudreve_v4'; then
+    docker info >/dev/null 2>&1 || return 1
+    # 项目还在（compose 文件存在）就更新：拉取新镜像后 up -d 会顺带把服务拉起来。
+    if [[ -f "${CLOUDREVE_V4_DIR}/docker-compose.yaml" ]]; then
         # 打印更新服务的信息
         print_info "$(t '.docker.cloudreve_v4.update')"
         # 切换到 Cloudreve v4 目录
@@ -1429,11 +1522,11 @@ function update_cloudreve_v4() {
 # 返回值: 无 (执行卸载过程)
 # =============================================================================
 function purge_cloudreve_v4() {
-    # 项目还在（目录或容器）就卸载，理由同 purge_cloudreve_v3。
-    if cloudreve_project_present "${CLOUDREVE_V4_DIR}" 'cloudreve_v4'; then
+    docker info >/dev/null 2>&1 || return 1
+    # 项目还在（目录、容器或遗留卷）就卸载，理由同 purge_cloudreve_v3。
+    if cloudreve_project_present "${CLOUDREVE_V4_DIR}" 'cloudreve_v4' 'backend_data' 'database_postgres' 'redis_data'; then
         # 打印彻底卸载的警告信息
         print_warn "$(t '.docker.cloudreve_v4.purge')"
-        # 只有 compose 文件还在才做 compose 操作，理由同 purge_cloudreve_v3。
         if [[ -f "${CLOUDREVE_V4_DIR}/docker-compose.yaml" ]]; then
             # 切换到 Cloudreve v4 目录
             cd "${CLOUDREVE_V4_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V4_DIR}"
@@ -1444,6 +1537,9 @@ function purge_cloudreve_v4() {
             docker compose down -v || print_error 'Failed to remove Cloudreve v4 containers and volumes; project files were retained.'
             # 切换到用户主目录
             cd "${HOME}" || print_error "Failed to enter directory: ${HOME}"
+        else
+            cloudreve_purge_orphans "${CLOUDREVE_V4_DIR}" 'cloudreve_v4' 'backend_data' 'database_postgres' 'redis_data' ||
+                print_error 'Failed to remove Cloudreve v4 containers and volumes; project files were retained.'
         fi
         # 删除整个 Cloudreve v4 目录
         rm -rf "${CLOUDREVE_V4_DIR}"
@@ -1458,10 +1554,13 @@ function purge_cloudreve_v4() {
 # 返回值: 无 (执行启动过程)
 # =============================================================================
 function start_cloudreve_v4() {
+    docker info >/dev/null 2>&1 || return 1
+    local running_names=''
+    running_names="$(docker ps --format '{{.Names}}' 2>/dev/null)" || return 1
     # 检查名为 cloudreve_v4 的容器是否未在运行
-    if ! docker ps --format "{{.Names}}" | grep -q "^cloudreve_v4\$"; then
-        # 检查 Cloudreve v4 目录是否存在
-        if [[ -d "${CLOUDREVE_V4_DIR}" ]]; then
+    if ! grep -Fxq 'cloudreve_v4' <<<"${running_names}"; then
+        # 检查 Cloudreve v4 的 docker-compose.yaml 是否存在
+        if [[ -f "${CLOUDREVE_V4_DIR}/docker-compose.yaml" ]]; then
             # 打印启动服务的信息
             print_info "$(t '.docker.cloudreve_v4.start_service')"
             # 切换到 Cloudreve v4 目录并启动服务
@@ -1470,7 +1569,7 @@ function start_cloudreve_v4() {
             # 等容器稳定运行，别把「启动命令成功」当成「服务已就绪」
             wait_container_running 'cloudreve_v4' || print_error "$(t '.docker.cloudreve_v4.up_fail')"
         else
-            # 如果目录不存在，打印回退安装的信息
+            # 如果编排文件不存在，打印回退安装的信息
             print_info "$(t '.docker.cloudreve_v4.install_fallback')"
             # 调用安装函数
             install_cloudreve_v4
@@ -1485,14 +1584,22 @@ function start_cloudreve_v4() {
 # 返回值: 无 (执行停止过程)
 # =============================================================================
 function stop_cloudreve_v4() {
+    docker info >/dev/null 2>&1 || return 1
+    local presence=0
+    cloudreve_container_present 'cloudreve_v4' || presence=$?
+    [[ "${presence}" -ne 2 ]] || return 1
     # 容器存在（含已停止）就执行 compose down，理由同 stop_cloudreve_v3。
-    if docker ps -a --format "{{.Names}}" | grep -q "^cloudreve_v4\$"; then
+    if [[ "${presence}" -eq 0 ]]; then
         # 打印停止服务的警告信息
         print_warn "$(t '.docker.cloudreve_v4.stop')"
-        # 切换到 Cloudreve v4 目录
-        cd "${CLOUDREVE_V4_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V4_DIR}"
-        # 停止服务
-        docker compose down
+        if [[ -f "${CLOUDREVE_V4_DIR}/docker-compose.yaml" ]]; then
+            # 切换到 Cloudreve v4 目录
+            cd "${CLOUDREVE_V4_DIR}" || print_error "Failed to enter directory: ${CLOUDREVE_V4_DIR}"
+            # 停止服务
+            docker compose down
+        else
+            cloudreve_purge_orphans "${CLOUDREVE_V4_DIR}" 'cloudreve_v4'
+        fi
     fi
 }
 

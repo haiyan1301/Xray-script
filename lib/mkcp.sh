@@ -32,7 +32,7 @@ function read_mkcp_transport() {
         log_tip "$(t '.handler.xdns.invalid_choice')" >&2
     done
     [[ "${parsed_answer}" == 'y' ]] || return 0
-    if port_in_list 53 "$@"; then
+    if port_in_list 53 "$@" || port_in_list '53/udp' "$@"; then
         log_error "$(t '.handler.xdns.busy')" >&2
         return 1
     fi

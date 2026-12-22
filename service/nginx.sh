@@ -169,24 +169,42 @@ function fetch_latest_nginx_version() {
 #   $@: 要安装的软件包名称列表
 # 返回值: 无 (执行包管理器命令安装软件)
 # =============================================================================
+function is_centos_stream() {
+    [[ -f /etc/os-release ]] || return 1
+    local os_id='' os_name=''
+    os_id="$(. /etc/os-release && printf '%s' "${ID:-}")"
+    os_name="$(. /etc/os-release && printf '%s %s' "${NAME:-}" "${PRETTY_NAME:-}")"
+    [[ "${os_id}" == 'centos' && "${os_name,,}" == *stream* ]]
+}
+
 function _install() {
     local -a packages_name=("$@")
-    local package_name
+    local package_name os_ver
 
     case "$(_os)" in # 根据操作系统类型进行分支处理
     centos)
         # 检查是否使用 dnf 包管理器 (较新版本 CentOS/Fedora)
         if cmd_exists "dnf"; then
-            # 添加必要的 dnf 插件和 EPEL 源
-            packages_name=(dnf-plugins-core epel-release epel-next-release "${packages_name[@]}")
-            # 针对 CentOS 9 的特殊处理
-            if [[ -n "$(_os_ver)" && "$(_os_ver)" -eq 9 ]]; then
+            os_ver="$(_os_ver)"
+            # 添加必要的 dnf 插件和 EPEL 源；epel-next-release 仅存在于 CentOS Stream 8/9
+            if is_centos_stream && [[ "${os_ver}" == '8' || "${os_ver}" == '9' ]]; then
+                packages_name=(dnf-plugins-core epel-release epel-next-release "${packages_name[@]}")
+            else
+                packages_name=(dnf-plugins-core epel-release "${packages_name[@]}")
+            fi
+            # 针对 CentOS/RHEL 9 系的特殊处理
+            if [[ -n "${os_ver}" && "${os_ver}" -eq 9 ]]; then
                 # 启用 EPEL 和 Remi 仓库
                 if [[ "${packages_name[*],,}" == *geoip-devel* ]] && ! rpm_package_installed GeoIP-devel; then
                     dnf makecache
-                    # 安装 EPEL 和 EPEL-Next 源
+                    if ! rpm_package_installed dnf-plugins-core; then
+                        _error_detect dnf install -y dnf-plugins-core
+                    fi
+                    # 安装 EPEL（及 CentOS Stream 9 上的 EPEL-Next）和 Remi 源
                     _error_detect dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
-                    _error_detect dnf install -y https://dl.fedoraproject.org/pub/epel/epel-next-release-latest-9.noarch.rpm
+                    if is_centos_stream; then
+                        _error_detect dnf install -y https://dl.fedoraproject.org/pub/epel/epel-next-release-latest-9.noarch.rpm
+                    fi
                     _error_detect dnf install -y https://rpms.remirepo.net/enterprise/remi-release-9.rpm
                     # 启用 Remi 模块化仓库
                     _error_detect dnf config-manager --set-enabled remi-modular
@@ -196,7 +214,7 @@ function _install() {
                     _error_detect dnf --enablerepo=remi install -y GeoIP-devel
                 fi
             # 针对 CentOS 8 的特殊处理
-            elif [[ -n "$(_os_ver)" && "$(_os_ver)" -eq 8 ]]; then
+            elif [[ -n "${os_ver}" && "${os_ver}" -eq 8 ]]; then
                 # 禁用可能冲突的 container-tools 模块流
                 if ! dnf module list 2>/dev/null | grep container-tools | grep -iwq "\[x\]"; then
                     _error_detect dnf module disable -y container-tools
@@ -399,16 +417,17 @@ function install_nginx_modules_atomically() {
 # Only successful updates carry a marker. Failed rollbacks and legacy
 # recovery copies are never pruned.
 function prune_nginx_update_backups() {
-    local root="${NGINX_PATH}/backups" path count=0
+    local root="${NGINX_PATH}/backups" entry path count=0
     [[ -d "${root}" && ! -L "${root}" ]] || return 1
-    while IFS= read -r -d '' path; do
-        [[ -f "${path}/.update-complete" && ! -L "${path}/.update-complete" ]] || continue
+    while IFS= read -r -d '' entry; do
+        path="${entry#* }"
+        [[ -n "${path}" && -f "${path}/.update-complete" && ! -L "${path}/.update-complete" ]] || continue
         count=$((count + 1))
         if ((count > 2)); then
             rm -rf -- "${path}" || return 1
         fi
     done < <(find "${root}" -mindepth 1 -maxdepth 1 -type d -name 'update-*' -printf '%T@ %p\0' |
-        sort -zrn | cut -z -d ' ' -f 2-)
+        sort -zrn)
 }
 
 function nginx_build_files_match() {
@@ -516,6 +535,18 @@ function install_nginx_update_transaction() (
                 mkdir -p -- "${NGINX_PATH}/modules" || restore_status=1
             fi
         fi
+        if [[ -f "${backup_dir}/nginx.conf" ]]; then
+            local staged_conf=''
+            staged_conf="$(mktemp "${NGINX_PATH}/conf/nginx.conf.restore.XXXXXX")" ||
+                restore_status=1
+            if [[ -n "${staged_conf}" ]]; then
+                if ! cp -p -- "${backup_dir}/nginx.conf" "${staged_conf}" ||
+                    ! mv -fT -- "${staged_conf}" "${NGINX_PATH}/conf/nginx.conf"; then
+                    rm -f -- "${staged_conf}"
+                    restore_status=1
+                fi
+            fi
+        fi
         if [[ -f "${backup_dir}/nginx" ]]; then
             install_nginx_binary_atomically \
                 "${backup_dir}/nginx" "${NGINX_PATH}/sbin/nginx" ||
@@ -524,7 +555,7 @@ function install_nginx_update_transaction() (
             restore_status=1
         fi
         rm -f -- /usr/sbin/nginx || restore_status=1
-        if [[ "${command_link_existed}" -eq 1 && "${restore_status}" -eq 0 ]]; then
+        if [[ "${command_link_existed}" -eq 1 ]]; then
             cp -a -- "${backup_dir}/usr-sbin-nginx" /usr/sbin/nginx ||
                 restore_status=1
         fi
@@ -571,6 +602,7 @@ function install_nginx_update_transaction() (
     fi
 
     cp -p -- "${NGINX_PATH}/sbin/nginx" "${backup_dir}/nginx" || return 1
+    cp -p -- "${NGINX_PATH}/conf/nginx.conf" "${backup_dir}/nginx.conf" || return 1
     if [[ -e /usr/sbin/nginx || -L /usr/sbin/nginx ]]; then
         cp -a -- /usr/sbin/nginx "${backup_dir}/usr-sbin-nginx" || return 1
         command_link_existed=1
@@ -590,7 +622,8 @@ function install_nginx_update_transaction() (
         return 1
     fi
     staged_modules=''
-    if ! "${new_binary}" -t -p "${NGINX_PATH}/" -c conf/nginx.conf; then
+    if ! migrate_nginx_runtime_config ||
+        ! "${new_binary}" -t -p "${NGINX_PATH}/" -c conf/nginx.conf; then
         restore_previous_nginx_update || true
         return 1
     fi
@@ -793,6 +826,13 @@ function resolve_nginx_source_inputs() {
     if [[ "${IS_ENABLE_BROTLI}" =~ ^[Yy]$ ]]; then
         NGINX_BROTLI_REV="$(nginx_remote_revision https://github.com/google/ngx_brotli)" || return 1
     fi
+    compute_nginx_inputs
+}
+
+# The recipe depends on the installed compiler, so recompute it after
+# compile_dependencies may have installed or upgraded gcc.
+function compute_nginx_inputs() {
+    local recipe compiler
     gen_cflags
     compiler="$(gcc -dumpfullversion -dumpversion 2>/dev/null || true)"
     recipe="$( { declare -f source_compile gen_cflags; printf '%s\n' "${cflags[*]}" "${compiler}" "$(uname -m)"; } | sha256sum)" || return 1
@@ -800,16 +840,18 @@ function resolve_nginx_source_inputs() {
 }
 
 function checkout_nginx_dependency() {
-    local name="$1" revision="$2"
+    local name="$1" revision="$2" prev_dir="${PWD}"
     [[ "${name}" == boringssl || "${name}" == ngx_brotli ]] || return 1
     [[ "${revision}" =~ ^[a-f0-9]{40}$ ]] || return 1
     _error_detect git init -q "${name}"
-    _error_detect git -C "${name}" remote add origin "https://github.com/google/${name}"
-    _error_detect git -C "${name}" fetch --depth=1 origin "${revision}"
-    _error_detect git -C "${name}" checkout --detach -q "${revision}"
+    cd -- "${name}" || print_error "Failed to enter directory: ${name}"
+    _error_detect git remote add origin "https://github.com/google/${name}"
+    _error_detect git fetch --depth=1 origin "${revision}"
+    _error_detect git checkout --detach -q "${revision}"
     if [[ "${name}" == ngx_brotli ]]; then
-        _error_detect git -C "${name}" submodule update --init --recursive
+        _error_detect git submodule update --init --recursive
     fi
+    cd -- "${prev_dir}" || print_error "Failed to return to directory: ${prev_dir}"
 }
 
 function source_compile() {
@@ -991,6 +1033,7 @@ function source_update() {
         return 0
     fi
     compile_dependencies || return 1
+    compute_nginx_inputs || return 1
     source_compile || return 1
     version="$(nginx_candidate_version objs/nginx)" || return 1
     [[ "${version}" == "${NGINX_SOURCE_VERSION#nginx-}" ]] || return 1

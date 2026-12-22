@@ -166,7 +166,7 @@ function nginx_artifact_relative_path_is_safe() {
     local domain
 
     case "${relative_path}" in
-    modules-enabled/stream.conf)
+    modules-enabled/stream.conf | conf.d/redirect.conf)
         return 0
         ;;
     certs/*/fullchain.pem | certs/*/privkey.pem)
@@ -361,6 +361,7 @@ function cleanup_nginx_artifact_journal() {
         "${journal_dir}/root/sites-available" \
         "${journal_dir}/root/sites-enabled" \
         "${journal_dir}/root/modules-enabled" \
+        "${journal_dir}/root/conf.d" \
         "${journal_dir}"/root/certs/* \
         "${journal_dir}/root/certs" \
         "${journal_dir}/root"; do
@@ -407,7 +408,9 @@ function create_nginx_artifact_journal() {
         fi
     done <<<"${domain_output}"
     if ! snapshot_nginx_artifact_entry \
-        "${journal_dir}" 'modules-enabled/stream.conf'; then
+            "${journal_dir}" 'modules-enabled/stream.conf' ||
+        ! snapshot_nginx_artifact_entry \
+            "${journal_dir}" 'conf.d/redirect.conf'; then
         cleanup_nginx_artifact_journal "${journal_dir}" >/dev/null 2>&1 || true
         return 1
     fi

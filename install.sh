@@ -464,7 +464,8 @@ function install_dependencies() {
         if cmd_exists "dnf"; then
             # 刷新仓库元数据并安装依赖（避免 dnf update 触发全系统升级）
             dnf makecache || return 1
-            dnf install -y dnf-plugins-core || return 1
+            dnf install -y epel-release dnf-plugins-core || return 1
+            dnf makecache || return 1
             for pkg in "${packages[@]}"; do
                 dnf install -y "${pkg}" || return 1
             done
@@ -839,8 +840,12 @@ function update_xray_script_transaction() (
     "${PROJECT_ROOT}/"*)
         return 1
         ;;
+    /proc/* | /dev/*)
+        ;;
     *)
-        launcher_external=1
+        if [[ -f "${restart_script}" && ! -L "${restart_script}" && -w "$(dirname -- "${restart_script}")" ]]; then
+            launcher_external=1
+        fi
         ;;
     esac
 
@@ -968,7 +973,10 @@ function check_xray_script_version() {
             safe_project_root="$(normalize_project_root "${PROJECT_ROOT}")" || _error "${I18N_DATA['path_invalid']}: ${PROJECT_ROOT}"
             PROJECT_ROOT="${safe_project_root}"
             local restart_script="${CUR_DIR}/${CUR_FILE}"
-            if [[ "${CUR_DIR}" == "${PROJECT_ROOT}" ]]; then
+            if [[ "${CUR_DIR}" == "${PROJECT_ROOT}" ||
+                "${restart_script}" == /proc/* || "${restart_script}" == /dev/* ||
+                ! -f "${restart_script}" || -L "${restart_script}" ||
+                ! -w "$(dirname -- "${restart_script}")" ]]; then
                 restart_script="${PROJECT_ROOT}/install.sh"
             fi
             update_xray_script_transaction "${remote_version}" "${restart_script}" ||
