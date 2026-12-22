@@ -692,7 +692,7 @@ function stop_renew_certificates() {
         # “停止续签”的公开操作默认保留正在被服务加载的证书。只有调用方
         # 已经成功切换到其他域名后，才显式要求清理旧部署目录。
         if [[ "${DELETE_DEPLOYED_CERT}" -eq 1 ]]; then
-            rm -rf -- "${SSL_CERT_PATH}/${DOMAIN}" || return 1
+            rm -rf -- "${SSL_CERT_PATH:?}/${DOMAIN:?}" || return 1
         fi
     else
         # 如果未提供域名，则打印警告。返回非 0：什么都没做不能算成功。
