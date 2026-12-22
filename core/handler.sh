@@ -6211,6 +6211,7 @@ function handler_purge() {
     local owned_features=''
     local owned_feature=''
     local has_owned_rules=0
+    local firewall_cleanup_failed=0
     local confirm=''
 
     # 卸载会同时销毁服务端 Xray 与本脚本的本地状态，且无法回滚，因此必须显式确认。
@@ -6251,9 +6252,21 @@ function handler_purge() {
     while IFS= read -r owned_feature; do
         [[ -n "${owned_feature}" ]] || continue
         if ! firewall_owned_close "${owned_feature}" '' 1; then
+            firewall_cleanup_failed=1
             log_warn "$(t ".${CUR_FILE}.purge.close_port_failed" | sed "s/\${owned_feature}/${owned_feature}/")" >&2
         fi
     done <<<"${owned_features}"
+    # 延迟写入的账本只剩回收失败的功能。仅将这些记录并入卸载前暂存的默认配置。
+    if [[ "${firewall_cleanup_failed}" -eq 1 ]]; then
+        if ! updated_config="$(jq -e '
+            .xray.firewallRules = (input | .xray.firewallRules)
+        ' "${staged_config}" - <<<"${SCRIPT_CONFIG}")" ||
+            ! write_config "${updated_config}" "${staged_config}"; then
+            rm -f -- "${staged_config}"
+            log_error "$(t ".${CUR_FILE}.purge.save_ledger_failed")" >&2
+            return 1
+        fi
+    fi
     # 仅在升级前无账本记录的旧安装上执行历史遗留规则清扫，避免误删用户原本自有的规则。
     if [[ "${has_owned_rules}" -eq 0 ]]; then
         handler_legacy_firewall_sweep "${pre_purge_config}" ||
