@@ -4,8 +4,17 @@ set -Eeuo pipefail
 
 XRAY_DIR="${XRAY_DIR_OVERRIDE:-/usr/local/share/xray}"
 
-GEOIP_URL="${GEOIP_URL_OVERRIDE:-https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geoip.dat}"
-GEOSITE_URL="${GEOSITE_URL_OVERRIDE:-https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geosite.dat}"
+SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_PATH:-${HOME}/.xray-script/config.json}"
+GITHUB_PROXY_PREFIX=''
+if [[ -z "${GEOIP_URL_OVERRIDE:-}" && -z "${GEOSITE_URL_OVERRIDE:-}" &&
+    -f "${SCRIPT_CONFIG_PATH}" ]] && command -v jq >/dev/null 2>&1; then
+    if [[ "$(jq -r '.xray.githubProxy // "n"' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || printf 'n')" == 'y' ]]; then
+        GITHUB_PROXY_PREFIX='https://gh-proxy.com/'
+    fi
+fi
+
+GEOIP_URL="${GEOIP_URL_OVERRIDE:-${GITHUB_PROXY_PREFIX}https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geoip.dat}"
+GEOSITE_URL="${GEOSITE_URL_OVERRIDE:-${GITHUB_PROXY_PREFIX}https://github.com/Loyalsoldier/v2ray-rules-dat/raw/release/geosite.dat}"
 GEOIP_SHA256_URL="${GEOIP_SHA256_URL_OVERRIDE:-}"
 GEOSITE_SHA256_URL="${GEOSITE_SHA256_URL_OVERRIDE:-}"
 if [[ -z "${GEOIP_SHA256_URL}" && -z "${GEOIP_URL_OVERRIDE:-}" ]]; then

@@ -82,7 +82,11 @@ def decode(value):
 def unbase64(value):
     clean_string(value, 1, MAX_INPUT)
     require(bool(re.fullmatch(r"[A-Za-z0-9+/_-]*={0,2}", value)))
-    return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    padded = value + "=" * (-len(value) % 4)
+    if "+" in value or "/" in value:
+        require("-" not in value and "_" not in value)
+        return base64.b64decode(padded, validate=True)
+    return base64.b64decode(padded, altchars=b"-_", validate=True)
 
 
 def query(value):
@@ -92,7 +96,7 @@ def query(value):
     for part in value.split("&"):
         require(bool(part) and "=" in part)
         key, val = part.split("=", 1)
-        key, val = decode(key.replace("+", " ")), decode(val.replace("+", " "))
+        key, val = decode(key), decode(val)
         require(key not in result)
         result[key] = val
     return result
@@ -110,8 +114,13 @@ def reality(params):
     require(spider.startswith("/"))
     settings = {"serverName": server, "fingerprint": fingerprint,
                 "publicKey": public, "shortId": short.lower(), "spiderX": spider}
-    if params.get("mldsa65Verify"):
-        verify = clean_string(params["mldsa65Verify"], 1, 10000)
+    pqv = params.get("pqv", "")
+    legacy_verify = params.get("mldsa65Verify", "")
+    if pqv and legacy_verify:
+        require(pqv == legacy_verify)
+    verify_raw = pqv or legacy_verify
+    if verify_raw:
+        verify = clean_string(verify_raw, 1, 10000)
         unbase64(verify)
         settings["mldsa65Verify"] = verify
     return settings
@@ -203,7 +212,7 @@ def parse_link(link):
         else:
             require(security == "reality")
             require(scheme != "trojan" or transport == "xhttp")
-            allowed = {"type", "security", "sni", "pbk", "sid", "spx", "fp", "mldsa65Verify"}
+            allowed = {"type", "security", "sni", "pbk", "sid", "spx", "fp", "pqv", "mldsa65Verify"}
             allowed |= {"flow", "encryption"} if scheme == "vless" else set()
             if transport == "xhttp":
                 allowed |= {"path", "host", "mode", "extra"}

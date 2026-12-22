@@ -23,7 +23,9 @@ function nginx_unit_is_managed() {
     local unit="$1" command suffix
     [[ -f "${unit}" && ! -L "${unit}" ]] || return 1
     # Recognize only the script's legacy or explicit-config command pair.
-    grep -Fq 'xray-nginx' "${unit}" && grep -Fq '/dev/shm/nginx' "${unit}" || return 1
+    # Legacy units (before the shared-socket migration) do not reference the
+    # xray-nginx group; they are migrated later by systemctl_config_nginx.
+    grep -Fq '/dev/shm/nginx' "${unit}" || return 1
     [[ "$(grep -Ec '^[[:space:]]*(ExecStart|ExecReload)[[:space:]]*=' "${unit}")" == 2 ]] || return 1
     for suffix in '' ' -c /usr/local/nginx/conf/nginx.conf'; do
         command="/usr/sbin/nginx${suffix} -g 'daemon on; master_process on;'"
@@ -53,6 +55,12 @@ function nginx_layout_matches() {
     fi
     if [[ -e "${unit}" ]]; then
         nginx_unit_is_managed "${unit}" || return 1
+    elif [[ "${phase}" == owned && ! -e /lib/systemd/system/nginx.service &&
+        ! -e /usr/lib/systemd/system/nginx.service && ! -e /etc/init.d/nginx ]] &&
+        nginx_candidate_version "${prefix}/sbin/nginx" >/dev/null 2>&1; then
+        # The script-built binary is present but its unit was removed: allow
+        # --service-config to recreate it and --purge to clean up.
+        :
     elif [[ "${phase}" != install || -e /lib/systemd/system/nginx.service ||
         -e /usr/lib/systemd/system/nginx.service || -e /etc/init.d/nginx || -e "${conf}/nginx.conf" ]]; then
         return 1

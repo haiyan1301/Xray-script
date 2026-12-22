@@ -219,8 +219,10 @@ function report_issue_retry() {
 }
 
 function ssl_require_managed_nginx() {
-    [[ "${NGINX_CONFIG_PATH}" == /usr/local/nginx/conf && "${SSL_NGINX_COMMAND}" -ef /usr/sbin/nginx ]] &&
+    if [[ "${NGINX_CONFIG_PATH}" == /usr/local/nginx/conf &&
+        ( ! -e "${SSL_NGINX_COMMAND}" || "${SSL_NGINX_COMMAND}" -ef /usr/sbin/nginx ) ]]; then
         require_managed_nginx
+    fi
 }
 
 function issue_certificate() (
@@ -498,7 +500,6 @@ EOF
             --keylength ec-256 \
             --accountkeylength ec-256 \
             --server zerossl \
-            --ocsp \
             --force; then
         operation_failed=1
         error_message="$(t ".${CUR_FILE}.issue.fail_ecc_issue")"
@@ -691,7 +692,7 @@ function stop_renew_certificates() {
         # “停止续签”的公开操作默认保留正在被服务加载的证书。只有调用方
         # 已经成功切换到其他域名后，才显式要求清理旧部署目录。
         if [[ "${DELETE_DEPLOYED_CERT}" -eq 1 ]]; then
-            rm -rf -- "${NGINX_CONFIG_PATH}/certs/${DOMAIN}" || return 1
+            rm -rf -- "${SSL_CERT_PATH:?}/${DOMAIN:?}" || return 1
         fi
     else
         # 如果未提供域名，则打印警告。返回非 0：什么都没做不能算成功。

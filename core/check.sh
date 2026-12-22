@@ -643,12 +643,13 @@ function check_xray_config_exists() {
 # =============================================================================
 function check_xray_version_exists() {
     local version="$1" # 获取版本号参数
+    local clean_version="${version#[vV]}"
 
     # 打印正在检查的信息
-    _info "$(t ".${CUR_FILE}.version.check")v${version}"
+    _info "$(t ".${CUR_FILE}.version.check")v${clean_version}"
 
     # 构造 GitHub Releases 页面的 URL
-    local version_url="https://github.com/XTLS/Xray-core/releases/tag/v${version#*v}"
+    local version_url="https://github.com/XTLS/Xray-core/releases/tag/v${clean_version}"
 
     # 使用 curl 获取页面的 HTTP 状态码
     local status_code=$(curl -L --connect-timeout 10 --max-time 20 -o /dev/null -s -w '%{http_code}\n' "$version_url")

@@ -198,17 +198,20 @@ function menu_cdn_backend() {
 function _cron_status_tag() {
     local raw_path="$1"
     local escaped_path="${raw_path}"
+    local cron_path=''
     local current_crontab=''
 
     if [[ "${escaped_path}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
         printf -v escaped_path '%q' "${raw_path}"
     fi
+    cron_path="${escaped_path//%/\\%}"
     if cmd_exists crontab; then
         current_crontab="$(LC_ALL=C crontab -l 2>/dev/null || true)"
     fi
     if [[ -n "${current_crontab}" ]] &&
         { printf '%s\n' "${current_crontab}" | grep -Fq -- "${raw_path}" ||
-            printf '%s\n' "${current_crontab}" | grep -Fq -- "${escaped_path}"; }; then
+            printf '%s\n' "${current_crontab}" | grep -Fq -- "${escaped_path}" ||
+            printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_path}"; }; then
         printf '[%s%s%s]\n' "${GREEN}" "$(t ".${CUR_FILE}.status.enabled")" "${NC}"
     else
         printf '[%s%s%s]\n' "${RED}" "$(t ".${CUR_FILE}.status.disabled")" "${NC}"

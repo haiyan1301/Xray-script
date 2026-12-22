@@ -174,12 +174,31 @@ function is_cdn_direct_mode() {
     [[ "${config_tag,,}" == 'cdn' && "$(get_cdn_backend)" == 'xray' ]]
 }
 
+function xray_public_listen_address() {
+    if [[ -r /proc/net/if_inet6 ]]; then
+        printf '::\n'
+    else
+        printf '0.0.0.0\n'
+    fi
+}
+
 function xray_runtime_owns_tcp_443() {
     [[ -r "${XRAY_CONFIG_PATH}" ]] || return 1
     jq -e '
         any(.inbounds[]?;
             (.port? == 443) and
             ((.streamSettings.network? // "") | IN("hysteria", "kcp") | not)
+        )
+    ' "${XRAY_CONFIG_PATH}" >/dev/null 2>&1
+}
+
+function xray_runtime_conflicts_with_nginx() {
+    [[ -r "${XRAY_CONFIG_PATH}" ]] || return 1
+    jq -e '
+        any(.inbounds[]?;
+            (.port? == 443 or .port? == 80) and
+            (((.listen? // "0.0.0.0") | tostring) as $l |
+                (($l | startswith("127.")) or $l == "::1" or ($l | startswith("/")) or ($l | startswith("@"))) | not)
         )
     ' "${XRAY_CONFIG_PATH}" >/dev/null 2>&1
 }
@@ -1466,6 +1485,21 @@ function port_in_list() {
     return 1
 }
 
+function multi_port_conflicts_used() {
+    local port="$1"
+    local config_tag="$2"
+    shift 2
+    local transports transport
+    transports="$(protocol_firewall_transports "${config_tag}")"
+    while IFS= read -r transport; do
+        [[ -n "${transport}" ]] || continue
+        if port_in_list "${port}" "$@" || port_in_list "${port}/${transport}" "$@"; then
+            return 0
+        fi
+    done <<<"${transports}"
+    return 1
+}
+
 function generate_unique_multi_port() {
     local requested="$1"
     local config_tag="$2"
@@ -1483,7 +1517,8 @@ function generate_unique_multi_port() {
         fi
     fi
 
-    while [[ "${port}" == "${XRAY_API_PORT}" ]] || port_in_list "${port}" "${used_ports[@]}" ||
+    while [[ "${port}" == "${XRAY_API_PORT}" ]] ||
+        multi_port_conflicts_used "${port}" "${config_tag}" "${used_ports[@]}" ||
         ! validate_warp_port_choice "${port}" "${config_tag}" 2>/dev/null ||
         ! validate_feature_port_conflict "${port}" xray "${config_tag}" 2>/dev/null; do
         attempts=$((attempts + 1))
@@ -1892,7 +1927,12 @@ function handler_read_multi_xray_config() {
             xray_port="$(generate_unique_multi_port "${CONFIG_DATA['port']}" "${config_tag}" "${used_ports[@]}")" || return 1
             read_multi_node_protocol_fields "${config_tag}" || return 1
         fi
-        used_ports+=("${xray_port}")
+        local node_transport node_transports
+        node_transports="$(protocol_firewall_transports "${config_tag}")"
+        while IFS= read -r node_transport; do
+            [[ -n "${node_transport}" ]] || continue
+            used_ports+=("${xray_port}/${node_transport}")
+        done <<<"${node_transports}"
         echo -e "${GREEN}[${multi_label}]${NC} $(t ".${CUR_FILE}.multi.port_assigned" | sed "s/{port}/${xray_port}/g")" >&2
 
         protocol_uses_hy2_certificate "${config_tag}" && has_hy2='y'
@@ -2553,11 +2593,24 @@ function handler_script_config() {
     fi
     # 打印绿色的配置更新提示
     log_config "$(t ".${CUR_FILE}.script.config_update")" >&2
+    local previous_hy2_domain=''
+    previous_hy2_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.hy2CertDomain // ""')"
     # 重置脚本配置 (默认重置 xray 部分)
     handler_reset_script_config 'xray' || return 1
     # 从 CONFIG_DATA 或生成器获取配置值
     # 获取配置标签
     local CONFIG_TAG="${1:-${CONFIG_DATA['tag']}}"
+    if ! protocol_supports_reverse "${CONFIG_TAG}" &&
+        [[ "$(echo "${SCRIPT_CONFIG}" | jq -r '(.xray.reverse // 0) | tonumber? // 0')" -eq 1 ]]; then
+        log_tip "Reverse proxy is not supported by ${CONFIG_TAG}; disabling reverse proxy." >&2
+        SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '
+            .xray.reverse = 0 |
+            .xray.reverseUuid = "" |
+            .xray.reverseTarget = "" |
+            .xray.reverseMode = "" |
+            del(.xray.reversePort)
+        ')" || return 1
+    fi
     # 获取规则状态
     local XRAY_RULES_STATUS="${CONFIG_DATA['rules']:-}"
     # 获取 block bt 状态
@@ -2593,6 +2646,9 @@ function handler_script_config() {
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cs "${CONFIG_DATA['hy2_cert_source']}" '.xray.hy2CertSource = $cs')"
         fi
         if [[ -n "${CONFIG_DATA['hy2_cert_domain']:-}" ]]; then
+            if [[ "${CONFIG_DATA['hy2_cert_domain'],,}" != "${previous_hy2_domain,,}" ]]; then
+                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.hy2CertAcmeDomain = ""')"
+            fi
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cd "${CONFIG_DATA['hy2_cert_domain']}" '.xray.hy2CertDomain = $cd')"
         fi
         if [[ -n "${CONFIG_DATA['hy2_cert_email']:-}" ]]; then
@@ -2700,6 +2756,9 @@ function handler_script_config() {
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cs "${CONFIG_DATA['hy2_cert_source']}" '.xray.hy2CertSource = $cs')"
         fi
         if [[ -n "${CONFIG_DATA['hy2_cert_domain']:-}" ]]; then
+            if [[ "${CONFIG_DATA['hy2_cert_domain'],,}" != "${previous_hy2_domain,,}" ]]; then
+                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq '.xray.hy2CertAcmeDomain = ""')"
+            fi
             SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg cd "${CONFIG_DATA['hy2_cert_domain']}" '.xray.hy2CertDomain = $cd')"
         fi
         if [[ -n "${CONFIG_DATA['hy2_cert_email']:-}" ]]; then
@@ -3284,6 +3343,11 @@ function handler_multi_xray_config() {
     fi
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
+    local public_listen
+    public_listen="$(xray_public_listen_address)"
+    XRAY_CONFIG="$(jq --arg listen "${public_listen}" \
+        '.inbounds |= map(if .listen? == "0.0.0.0" then .listen = $listen else . end)' \
+        <<<"${XRAY_CONFIG}")" || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
     if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
         validate_warp_listeners "${XRAY_CONFIG}" || return 1
@@ -3301,6 +3365,8 @@ function handler_multi_xray_config() {
     if [[ "${reverse_status}" -eq 1 ]]; then
         local reverse_port=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.reversePort // 8443')
         firewall_owned_open 'reverse' "${reverse_port}" tcp || return 1
+    elif jq -e 'any(.xray.firewallRules[]?; .feature == "reverse")' <<<"${SCRIPT_CONFIG}" >/dev/null 2>&1; then
+        firewall_owned_close 'reverse' || return 1
     fi
 }
 
@@ -3408,13 +3474,15 @@ function handler_xray_config() {
         fi
 
         XRAY_PORT=443
-        local certificates_json="$(jq -n \
+        local certificates_json=''
+        certificates_json="$(jq -n \
             --arg cert "${CDN_FULLCHAIN}" \
             --arg key "${CDN_PRIVKEY}" \
             '[{certificateFile: $cert, keyFile: $key}]')" || return 1
         if [[ -n "${CDN_DOWN_DOMAIN}" ]]; then
-            local CDN_DOWN_SOURCE="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnDownCertSource // ""')"
-            local cdn_down_cert_dir="$(get_cdn_direct_cert_dir "${CDN_DOWN_DOMAIN}" "${CDN_DOWN_SOURCE}")" || return 1
+            local CDN_DOWN_SOURCE='' cdn_down_cert_dir=''
+            CDN_DOWN_SOURCE="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnDownCertSource // ""')" || return 1
+            cdn_down_cert_dir="$(get_cdn_direct_cert_dir "${CDN_DOWN_DOMAIN}" "${CDN_DOWN_SOURCE}")" || return 1
             local CDN_DOWN_FULLCHAIN="${cdn_down_cert_dir}/fullchain.pem"
             local CDN_DOWN_PRIVKEY="${cdn_down_cert_dir}/privkey.pem"
             if ! validate_cdn_direct_certificate "${CDN_DOWN_FULLCHAIN}" "${CDN_DOWN_PRIVKEY}" "${CDN_DOWN_DOMAIN}"; then
@@ -3426,9 +3494,12 @@ function handler_xray_config() {
                 --arg key "${CDN_DOWN_PRIVKEY}" \
                 '. + [{certificateFile: $cert, keyFile: $key}]')" || return 1
         fi
+        local cdn_listen=''
+        cdn_listen="$(xray_public_listen_address)"
         XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq \
+            --arg listen "${cdn_listen}" \
             --argjson certificates "${certificates_json}" '
-            .inbounds[1].listen = "0.0.0.0" |
+            .inbounds[1].listen = $listen |
             .inbounds[1].port = 443 |
             .inbounds[1].streamSettings.security = "tls" |
             .inbounds[1].streamSettings.sockopt = (
@@ -3603,6 +3674,11 @@ function handler_xray_config() {
     fi
     handler_apply_lan_config || return 1
     handler_apply_relay_config || return 1
+    local public_listen
+    public_listen="$(xray_public_listen_address)"
+    XRAY_CONFIG="$(jq --arg listen "${public_listen}" \
+        '.inbounds |= map(if .listen? == "0.0.0.0" then .listen = $listen else . end)' \
+        <<<"${XRAY_CONFIG}")" || return 1
     relay_validate_runtime_references "${XRAY_CONFIG}" || return 1
     if [[ "${WARP_STATUS:-0}" -eq 1 && "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
         validate_warp_listeners "${XRAY_CONFIG}" || return 1
@@ -3636,6 +3712,8 @@ function handler_xray_config() {
     if [[ "${reverse_status}" -eq 1 ]]; then
         local reverse_port=$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.reversePort // 8443')
         firewall_owned_open 'reverse' "${reverse_port}" tcp || return 1
+    elif jq -e 'any(.xray.firewallRules[]?; .feature == "reverse")' <<<"${SCRIPT_CONFIG}" >/dev/null 2>&1; then
+        firewall_owned_close 'reverse' || return 1
     fi
 }
 
@@ -4136,7 +4214,10 @@ function configure_acme_certificate_challenge() {
     local -a roots=()
 
     case "${consumer}" in
-    nginx) desired='/var/www/_zerossl' ;;
+    nginx)
+        desired='/var/www/_zerossl'
+        mkdir -p -- "${desired}" || return 1
+        ;;
     xray) desired='no' ;;
     *) return 1 ;;
     esac
@@ -4410,9 +4491,7 @@ function list_active_acme_certificate_consumers() {
             (.xray.hy2CertAcmeDomain // "") as $acme_domain |
             if $acme_domain == "" then (.xray.hy2CertDomain // "") else $acme_domain end
         ')" || return 1
-        if ! target_dir="$(get_xray_runtime_cert_dir 2>/dev/null)"; then
-            target_dir="$(get_hy2_cert_dir "${domain}" "${source}")" || return 1
-        fi
+        target_dir="$(get_hy2_cert_dir "${domain}" "${source}")" || return 1
         emit_active_acme_certificate_consumer \
             "${requested_main_domain}" "${acme_domain}" "${domain}" \
             'xray' "${target_dir}" || return 1
@@ -4590,6 +4669,9 @@ function cleanup_acme_certificate_if_unused() {
     if [[ "${delete_deployed}" == 'y' && "${ACME_CONFIG_USES_REQUESTED_DOMAIN:-0}" -eq 0 ]]; then
         [[ -n "${deployed_dir}" && "${deployed_dir}" != '/' ]] || return 1
         rm -rf -- "${deployed_dir}" || return 1
+        if [[ -n "${managed_domain}" && "${usage_status}" -eq 0 ]]; then
+            handler_restore_certificate_renewal_hooks || return 1
+        fi
     fi
 }
 
@@ -4880,7 +4962,6 @@ function handler_cdn_direct_cert_role() {
                     --accountkeylength ec-256 \
                     --accountemail "${account_email}" \
                     --server zerossl \
-                    --ocsp \
                     --force; then
                     acme_status=0
                 else
@@ -4962,6 +5043,8 @@ function handler_cdn_direct_cert() {
     fi
     for role in "${roles[@]}"; do
         role_action="${action}"
+        source=''
+        domain_key=''
         if [[ "${action}" == 'renew' ]]; then
             domain="$(echo "${SCRIPT_CONFIG}" | jq -r \
                 --arg role "${role}" '.nginx[$role] // ""')" || return 1
@@ -4972,32 +5055,108 @@ function handler_cdn_direct_cert() {
             fi
             if [[ "${source}" == '1' ]]; then
                 managed_domain="$(acme_main_domain_for_name "${domain}" 2>/dev/null || true)"
-                [[ -n "${managed_domain}" ]] || return 1
-                domain_key="${managed_domain,,}"
-                if [[ -n "${renewed_domains[${domain_key}]:-}" ]]; then
-                    role_action='install'
+                if [[ -n "${managed_domain}" ]]; then
+                    domain_key="${managed_domain,,}"
+                    if [[ -n "${renewed_domains[${domain_key}]:-}" ]]; then
+                        role_action='install'
+                    fi
                 fi
             fi
         fi
         handler_cdn_direct_cert_role "${role_action}" "${role}" || return 1
         if [[ "${action}" == 'renew' && "${source:-}" == '1' ]]; then
-            renewed_domains["${domain_key}"]=1
+            if [[ -z "${domain_key}" ]]; then
+                managed_domain="$(acme_main_domain_for_name "${domain}" 2>/dev/null || true)"
+                domain_key="${managed_domain,,}"
+            fi
+            [[ -z "${domain_key}" ]] || renewed_domains["${domain_key}"]=1
         fi
     done
 }
 
+function apply_cdn_down_direct_transaction() (
+    local old_config="$1"
+    local new_domain="$2"
+    local new_acme_preexisting="$3"
+    local acme_cert_dir="$4"
+    local custom_cert_dir="$5"
+    local acme_cert_dir_preexisting="$6"
+    local custom_cert_dir_preexisting="$7"
+    local runtime_snapshot='' runtime_state='missing'
+
+    function finish_cdn_down_direct_transaction() {
+        local status="$1"
+        txn_finish_enter ignore
+        if txn_should_rollback; then
+            SCRIPT_CONFIG="${old_config}"
+            write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || true
+            if [[ "${runtime_state}" == 'file' ]]; then
+                cp -p -- "${runtime_snapshot}" "${XRAY_CONFIG_PATH}" || true
+            else
+                rm -f -- "${XRAY_CONFIG_PATH}" || true
+            fi
+            handler_restart >/dev/null 2>&1 || true
+            if [[ "${new_acme_preexisting}" -eq 0 && -n "${new_domain}" ]] &&
+                acme_manages_certificate "${new_domain}"; then
+                cleanup_acme_certificate_if_unused \
+                    "${new_domain}" 'y' "${acme_cert_dir}" >/dev/null 2>&1 || true
+            fi
+            if [[ "${acme_cert_dir_preexisting}" -eq 0 && -n "${acme_cert_dir}" ]]; then
+                rm -rf -- "${acme_cert_dir}"
+            fi
+            if [[ "${custom_cert_dir_preexisting}" -eq 0 && -n "${custom_cert_dir}" ]]; then
+                rm -rf -- "${custom_cert_dir}"
+            fi
+            handler_restore_certificate_renewal_hooks >/dev/null 2>&1 || true
+        fi
+        [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
+        exit "${status}"
+    }
+
+    txn_begin finish_cdn_down_direct_transaction
+
+    if [[ -L "${XRAY_CONFIG_PATH}" ]]; then
+        return 1
+    elif [[ -f "${XRAY_CONFIG_PATH}" ]]; then
+        runtime_state='file'
+        runtime_snapshot="$(mktemp "${XRAY_CONFIG_PATH}.cdn-down.XXXXXX")" || return 1
+        cp -p -- "${XRAY_CONFIG_PATH}" "${runtime_snapshot}" || return 1
+    elif [[ -e "${XRAY_CONFIG_PATH}" ]]; then
+        return 1
+    fi
+
+    txn_mark_mutation
+    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg domain "${new_domain}" '
+        .nginx.certificates //= {} |
+        .nginx.cdnDown = $domain |
+        .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
+        .xray.cdnDownCertHostname = "" |
+        .xray.cdnDownCertSource = "" |
+        .xray.cdnDownCertFullchain = "" |
+        .xray.cdnDownCertPrivkey = ""
+    ')" || return 1
+    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+    if [[ -n "${new_domain}" ]]; then
+        handler_cdn_direct_cert_role 'prepare' 'cdnDown' || return 1
+    fi
+    handler_xray_config 1 || return 1
+    handler_restart || return 1
+    txn_commit
+    return 0
+)
+
 function handler_change_cdn_down_direct() {
     local old_config="${SCRIPT_CONFIG}"
-    local old_domain old_source new_domain runtime_snapshot=''
-    local new_acme_preexisting=0 new_acme_created=0
-    local acme_cert_dir custom_cert_dir acme_cert_dir_preexisting=0 custom_cert_dir_preexisting=0
-    local runtime_state='missing' operation_status=0
+    local old_domain old_source new_domain
+    local new_acme_preexisting=0
+    local acme_cert_dir='' custom_cert_dir=''
+    local acme_cert_dir_preexisting=0 custom_cert_dir_preexisting=0
 
     old_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')"
     old_source="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.cdnDownCertSource // ""')"
     exec_read 'cdn-down' || return 1
     new_domain="${CONFIG_DATA['cdn-down']:-}"
-    [[ "${new_domain}" != "${old_domain}" ]] || return 0
+    [[ "${new_domain,,}" != "${old_domain,,}" ]] || return 0
 
     if [[ -n "${new_domain}" ]]; then
         acme_manages_certificate "${new_domain}" && new_acme_preexisting=1
@@ -5007,70 +5166,17 @@ function handler_change_cdn_down_direct() {
         [[ -e "${custom_cert_dir}" ]] && custom_cert_dir_preexisting=1
     fi
 
-    if [[ -L "${XRAY_CONFIG_PATH}" ]]; then
-        return 1
-    elif [[ -f "${XRAY_CONFIG_PATH}" ]]; then
-        runtime_state='file'
-        runtime_snapshot="$(mktemp "${XRAY_CONFIG_PATH}.cdn-down.XXXXXX")" || return 1
-        cp -p -- "${XRAY_CONFIG_PATH}" "${runtime_snapshot}" || {
-            rm -f -- "${runtime_snapshot}"
-            return 1
-        }
-    elif [[ -e "${XRAY_CONFIG_PATH}" ]]; then
-        return 1
-    fi
-
-    SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg domain "${new_domain}" '
-        .nginx.certificates //= {} |
-        .nginx.cdnDown = $domain |
-        .nginx.certificates.cdnDown = {hostname:"",source:"",fullchain:"",privkey:""} |
-        .xray.cdnDownCertHostname = "" |
-        .xray.cdnDownCertSource = "" |
-        .xray.cdnDownCertFullchain = "" |
-        .xray.cdnDownCertPrivkey = ""
-    ')" || operation_status=1
-    if [[ "${operation_status}" -eq 0 ]]; then
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 && -n "${new_domain}" ]]; then
-        handler_cdn_direct_cert_role 'prepare' 'cdnDown' || operation_status=1
-        if [[ "${new_acme_preexisting}" -eq 0 ]] && acme_manages_certificate "${new_domain}"; then
-            new_acme_created=1
-        fi
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_xray_config 1 || operation_status=1
-    fi
-    if [[ "${operation_status}" -eq 0 ]]; then
-        handler_restart || operation_status=1
-    fi
-
-    if [[ "${operation_status}" -ne 0 ]]; then
-        SCRIPT_CONFIG="${old_config}"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || true
-        if [[ "${runtime_state}" == 'file' ]]; then
-            cp -p -- "${runtime_snapshot}" "${XRAY_CONFIG_PATH}" || true
-        else
-            rm -f -- "${XRAY_CONFIG_PATH}" || true
-        fi
-        handler_restart >/dev/null 2>&1 || true
-        if [[ "${new_acme_created}" -eq 1 ]]; then
-            cleanup_acme_certificate_if_unused \
-                "${new_domain}" 'y' "${acme_cert_dir}" >/dev/null 2>&1 || true
-        fi
-        if [[ "${acme_cert_dir_preexisting}" -eq 0 && -n "${acme_cert_dir}" ]]; then
-            rm -rf -- "${acme_cert_dir}"
-        fi
-        if [[ "${custom_cert_dir_preexisting}" -eq 0 && -n "${custom_cert_dir}" ]]; then
-            rm -rf -- "${custom_cert_dir}"
-        fi
-        [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
+    if ! apply_cdn_down_direct_transaction \
+        "${old_config}" "${new_domain}" "${new_acme_preexisting}" \
+        "${acme_cert_dir}" "${custom_cert_dir}" \
+        "${acme_cert_dir_preexisting}" "${custom_cert_dir_preexisting}"; then
+        SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || printf '%s\n' "${old_config}")"
         log_error "$(t ".${CUR_FILE}.cdn_split.config_fail")" >&2
         return 1
     fi
 
-    [[ -z "${runtime_snapshot}" ]] || rm -f -- "${runtime_snapshot}"
-    if [[ -n "${old_domain}" && "${old_domain}" != "${new_domain}" && "${old_source}" == '1' ]] &&
+    SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+    if [[ -n "${old_domain}" && "${old_domain,,}" != "${new_domain,,}" && "${old_source}" == '1' ]] &&
         acme_manages_certificate "${old_domain}"; then
         local old_acme_cert_dir=''
         old_acme_cert_dir="$(get_cdn_direct_cert_dir "${old_domain}" '1')" || true
@@ -5097,12 +5203,16 @@ function handler_cleanup_stale_cdn_down() {
     local stale_domain="$1"
     local cleanup_mode="${2:-all}"
     local nginx_cert_dir direct_acme_dir direct_custom_dir
+    local active_domain active_cdn active_cdn_down
 
     [[ -n "${stale_domain}" ]] || return 0
     exec_check '--domain-format' "${stale_domain}" >/dev/null 2>&1 || return 1
-    if [[ "${stale_domain}" == "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.domain // ""')" ||
-        "${stale_domain}" == "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdn // ""')" ||
-        "${stale_domain}" == "$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.cdnDown // ""')" ]]; then
+    active_domain="$(echo "${SCRIPT_CONFIG}" | jq -r '(.nginx.domain // "") | ascii_downcase')"
+    active_cdn="$(echo "${SCRIPT_CONFIG}" | jq -r '(.nginx.cdn // "") | ascii_downcase')"
+    active_cdn_down="$(echo "${SCRIPT_CONFIG}" | jq -r '(.nginx.cdnDown // "") | ascii_downcase')"
+    if [[ "${stale_domain,,}" == "${active_domain}" ||
+        "${stale_domain,,}" == "${active_cdn}" ||
+        "${stale_domain,,}" == "${active_cdn_down}" ]]; then
         return 0
     fi
     nginx_cert_dir="${NGINX_CONFIG_DIR}/certs/${stale_domain}"
@@ -5184,7 +5294,14 @@ function handler_hy2_cert() {
             local managed_reuse_acme_domain=''
             if [[ "${cert_reuse_choice}" == "xray-certs" ||
                 "${cert_reuse_choice}" == "legacy-xray-certs" ]]; then
-                reuse_acme_domain="${CERT_ACME_DOMAIN:-${CERT_DOMAIN}}"
+                reuse_acme_domain="${CERT_DOMAIN}"
+                if [[ -n "${CERT_ACME_DOMAIN}" ]]; then
+                    local covered_main=''
+                    covered_main="$(acme_main_domain_for_name "${CERT_DOMAIN}" 2>/dev/null || true)"
+                    if [[ -n "${covered_main}" && "${covered_main,,}" == "${CERT_ACME_DOMAIN,,}" ]]; then
+                        reuse_acme_domain="${CERT_ACME_DOMAIN}"
+                    fi
+                fi
             fi
             # Automatic certificate sources may only reuse a certificate that
             # still has a matching ECC record in acme.sh. Reinstalling it here
@@ -5245,7 +5362,6 @@ function handler_hy2_cert() {
                     --accountkeylength ec-256 \
                     --accountemail "${ACCOUNT_EMAIL}" \
                     --server zerossl \
-                    --ocsp \
                     --force; then
                     acme_status=0
                 else
@@ -5400,7 +5516,7 @@ function handler_prepare_protocol_services() {
     fi
 
     require_managed_nginx || return 1
-    if xray_runtime_owns_tcp_443 && systemctl -q is-active xray; then
+    if xray_runtime_conflicts_with_nginx && systemctl -q is-active xray; then
         if ! systemctl -q stop xray; then
             log_error "$(t ".${CUR_FILE}.cdn_direct.release_port_fail")" >&2
             return 1
@@ -5450,16 +5566,60 @@ function normalize_xray_version() {
     printf 'v%s\n' "${version}"
 }
 
+function fetch_xray_release_tag() {
+    local mode="$1"
+    local use_proxy="${2:-n}"
+    local api_url='' proxy_url='' release_data='' tag='' effective_url=''
+
+    case "${mode}" in
+    latest) api_url='https://api.github.com/repos/XTLS/Xray-core/releases' ;;
+    release) api_url='https://api.github.com/repos/XTLS/Xray-core/releases/latest' ;;
+    *) return 1 ;;
+    esac
+
+    local -a urls=()
+    if [[ "${use_proxy}" == 'y' ]]; then
+        urls+=("https://gh-proxy.com/${api_url}" "${api_url}")
+    else
+        urls+=("${api_url}")
+    fi
+
+    for proxy_url in "${urls[@]}"; do
+        if release_data="$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "${proxy_url}" 2>/dev/null)"; then
+            if [[ "${mode}" == 'latest' ]]; then
+                tag="$(jq -er '[.[] | select(.draft != true)][0].tag_name | strings' <<<"${release_data}" 2>/dev/null || true)"
+            else
+                tag="$(jq -er '.tag_name | strings' <<<"${release_data}" 2>/dev/null || true)"
+            fi
+            if [[ -n "${tag}" ]]; then
+                printf '%s\n' "${tag}"
+                return 0
+            fi
+        fi
+    done
+
+    if [[ "${mode}" == 'release' && "${use_proxy}" == 'y' ]]; then
+        effective_url="$(curl -fsSLI --retry 2 --connect-timeout 15 --max-time 30 -o /dev/null -w '%{url_effective}\n' \
+            'https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/latest' 2>/dev/null || true)"
+        tag="$(sed -nE 's#.*/releases/tag/(v?[^/?#]+).*#\1#p' <<<"${effective_url}")"
+        if [[ -n "${tag}" ]]; then
+            printf '%s\n' "${tag}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 function handler_xray_version() {
     local xray_version="${1:-release}"
     local persist="${2:-y}"
-    local release_data=''
+    local use_proxy=''
+    use_proxy="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.githubProxy // "n"')"
     # 根据版本指定参数确定具体版本
     case "${xray_version,,}" in
     latest)
         # 获取最新的 Xray 版本
-        if ! release_data="$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 https://api.github.com/repos/XTLS/Xray-core/releases)" ||
-            ! CONFIG_DATA['version']="$(jq -er '[.[] | select(.draft != true)][0].tag_name | strings' <<<"${release_data}")"; then
+        if ! CONFIG_DATA['version']="$(fetch_xray_release_tag 'latest' "${use_proxy,,}")"; then
             _error "$(t ".${CUR_FILE}.xray_version.fetch_fail")"
         fi
         ;;
@@ -5469,8 +5629,7 @@ function handler_xray_version() {
         ;;
     release | '')
         # 获取最新的 release 版本
-        if ! release_data="$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 https://api.github.com/repos/XTLS/Xray-core/releases/latest)" ||
-            ! CONFIG_DATA['version']="$(jq -er '.tag_name | strings' <<<"${release_data}")"; then
+        if ! CONFIG_DATA['version']="$(fetch_xray_release_tag 'release' "${use_proxy,,}")"; then
             _error "$(t ".${CUR_FILE}.xray_version.fetch_fail")"
         fi
         ;;
@@ -5794,6 +5953,26 @@ function handler_install() {
         return 1
     fi
 
+    # 宿主机已预装 Xray 且非强制重装时，直接读取本地二进制版本并补齐 .xray.version，
+    # 避免无意义访问 GitHub API 或导致 .xray.version 长期为空。
+    if [[ -x "${XRAY_BIN_PATH}" && "${force_install}" == 'n' ]]; then
+        local existing_version='' detected_output='' detected_version=''
+        existing_version="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')"
+        if [[ -z "${existing_version}" || "${existing_version}" == 'null' ]]; then
+            detected_output="$("${XRAY_BIN_PATH}" version 2>/dev/null || "${XRAY_BIN_PATH}" -version 2>/dev/null || true)"
+            detected_version="$(sed -nE '1{s/^Xray[[:space:]]+v?([^[:space:]]+).*/\1/p;}' <<<"${detected_output}")"
+            if detected_version="$(normalize_xray_version "${detected_version}")"; then
+                SCRIPT_CONFIG="$(echo "${SCRIPT_CONFIG}" | jq --arg xray "${detected_version}" '.xray.version = $xray')" || return 1
+                write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+                runtime_guard_refresh_script_digest
+                CONFIG_DATA['version']="${detected_version}"
+            fi
+        else
+            CONFIG_DATA['version']="${existing_version}"
+        fi
+        return 0
+    fi
+
     # 如果提供了版本参数，则处理版本配置
     if [[ "${resolved_version}" == 'y' ]]; then
         CONFIG_DATA['version']="$(normalize_xray_version "${xray_version}")" || return 1
@@ -5947,13 +6126,15 @@ function handler_install() {
 # 返回值: 0-全部回收成功或无可回收 1-至少一条失败
 # =============================================================================
 function handler_legacy_firewall_sweep() {
+    local snapshot_config="${1:-${SCRIPT_CONFIG}}"
     local backend config_tag port protocol tag transport rule status=0 spec
+    local ipv4 ipv6
     local -a specs=()
     local -A seen=()
 
-    config_tag="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.tag // empty')" || return 1
+    config_tag="$(echo "${snapshot_config}" | jq -r '.xray.tag // empty')" || return 1
     if ! protocol_is_multi_config "${config_tag}"; then
-        port="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.port // empty')"
+        port="$(echo "${snapshot_config}" | jq -r '.xray.port // empty')"
         if [[ "${port}" =~ ^[0-9]+$ ]]; then
             while IFS= read -r transport; do
                 [[ -n "${transport}" ]] || continue
@@ -5967,8 +6148,8 @@ function handler_legacy_firewall_sweep() {
             [[ -n "${transport}" ]] || continue
             specs+=("${port} ${transport}")
         done < <(protocol_firewall_transports "${tag}")
-    done < <(echo "${SCRIPT_CONFIG}" | jq -r '.xray.nodes[]? | "\(.port)\t\(.tag | ascii_downcase)"')
-    if [[ "${config_tag,,}" == 'cdn' && "$(get_cdn_backend)" == 'xray' ]]; then
+    done < <(echo "${snapshot_config}" | jq -r '.xray.nodes[]? | "\(.port)\t\(.tag | ascii_downcase)"')
+    if [[ "${config_tag,,}" == 'cdn' && "$(echo "${snapshot_config}" | jq -r '.xray.cdnBackend // "nginx"')" == 'xray' ]]; then
         specs+=("443 tcp")
     fi
     ((${#specs[@]})) || return 0
@@ -5981,9 +6162,26 @@ function handler_legacy_firewall_sweep() {
         seen["${spec}"]=1
         port="${spec%% *}"
         protocol="${spec##* }"
-        # 已被账本接管的端口由账本回收，这里不重复处理。
-        firewall_ledger_port_owned "${port}" "${protocol}" && continue
-        rule="$(firewall_rule_json 'legacy' "${backend}" "${port}" "${protocol}" 'true' 'true')" || {
+        # 已被卸载前账本接管的端口由账本回收，这里不重复处理。
+        if SCRIPT_CONFIG="${snapshot_config}" firewall_ledger_port_owned "${port}" "${protocol}"; then
+            continue
+        fi
+        ipv4='true'
+        ipv6='true'
+        if [[ "${backend}" == 'iptables' ]]; then
+            ipv4='false'
+            ipv6='false'
+            if command -v iptables &>/dev/null &&
+                iptables -C INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
+                ipv4='true'
+            fi
+            if command -v ip6tables &>/dev/null &&
+                ip6tables -C INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
+                ipv6='true'
+            fi
+            [[ "${ipv4}" == 'true' || "${ipv6}" == 'true' ]] || continue
+        fi
+        rule="$(firewall_rule_json 'legacy' "${backend}" "${port}" "${protocol}" "${ipv4}" "${ipv6}")" || {
             status=1
             continue
         }
@@ -6009,8 +6207,11 @@ function handler_purge() {
     local script_content=''
     local updated_config=''
     local staged_config=''
+    local pre_purge_config="${SCRIPT_CONFIG}"
     local owned_features=''
     local owned_feature=''
+    local has_owned_rules=0
+    local firewall_cleanup_failed=0
     local confirm=''
 
     # 卸载会同时销毁服务端 Xray 与本脚本的本地状态，且无法回滚，因此必须显式确认。
@@ -6028,22 +6229,11 @@ function handler_purge() {
     # A download/checksum failure must leave the running service's ports intact.
     script_content="$(fetch_xray_install_script "$(jq -r '.xray.githubProxy // "n"' <<<"${SCRIPT_CONFIG}")")" || return 1
 
-    # 防火墙放行记录随后的 reset_json_fields 会一并清空，归属信息一旦丢失便无法再回收端口，
-    # 因此必须先从账本读出 feature 并逐个关闭放行规则。feature 由账本自身派生，新增 feature 无需改这里。
     if ! owned_features="$(firewall_ledger_features)"; then
         log_error "$(t ".${CUR_FILE}.purge.read_ledger_failed")" >&2
         return 1
     fi
-    while IFS= read -r owned_feature; do
-        [[ -n "${owned_feature}" ]] || continue
-        if ! firewall_owned_close "${owned_feature}"; then
-            log_error "$(t ".${CUR_FILE}.purge.close_port_failed" | sed "s/\${owned_feature}/${owned_feature}/")" >&2
-            return 1
-        fi
-    done <<<"${owned_features}"
-    # 升级前的放行规则没有账本记录，按已知端口形态补一次回收；失败不阻断卸载。
-    handler_legacy_firewall_sweep ||
-        log_warn "$(t ".${CUR_FILE}.purge.legacy_sweep_failed")" >&2
+    [[ -n "${owned_features}" ]] && has_owned_rules=1
 
     updated_config="$(purged_xray_state)" || return 1
     staged_config="$(mktemp "${SCRIPT_CONFIG_PATH}.purge.XXXXXX")" || return 1
@@ -6056,6 +6246,31 @@ function handler_purge() {
         rm -f -- "${staged_config}"
         log_error "Xray uninstall failed; local state was preserved." >&2
         return 1
+    fi
+
+    # 仅在 Xray 卸载成功后才回收防火墙规则，避免卸载失败时提前封死运行中的服务或破坏账本。
+    while IFS= read -r owned_feature; do
+        [[ -n "${owned_feature}" ]] || continue
+        if ! firewall_owned_close "${owned_feature}" '' 1; then
+            firewall_cleanup_failed=1
+            log_warn "$(t ".${CUR_FILE}.purge.close_port_failed" | sed "s/\${owned_feature}/${owned_feature}/")" >&2
+        fi
+    done <<<"${owned_features}"
+    # 延迟写入的账本只剩回收失败的功能。仅将这些记录并入卸载前暂存的默认配置。
+    if [[ "${firewall_cleanup_failed}" -eq 1 ]]; then
+        if ! updated_config="$(jq -e '
+            .xray.firewallRules = (input | .xray.firewallRules)
+        ' "${staged_config}" - <<<"${SCRIPT_CONFIG}")" ||
+            ! write_config "${updated_config}" "${staged_config}"; then
+            rm -f -- "${staged_config}"
+            log_error "$(t ".${CUR_FILE}.purge.save_ledger_failed")" >&2
+            return 1
+        fi
+    fi
+    # 仅在升级前无账本记录的旧安装上执行历史遗留规则清扫，避免误删用户原本自有的规则。
+    if [[ "${has_owned_rules}" -eq 0 ]]; then
+        handler_legacy_firewall_sweep "${pre_purge_config}" ||
+            log_warn "$(t ".${CUR_FILE}.purge.legacy_sweep_failed")" >&2
     fi
 
     if ! mv -fT -- "${staged_config}" "${SCRIPT_CONFIG_PATH}"; then
@@ -6085,17 +6300,18 @@ function handler_purge() {
 
 function cleanup_xray_managed_crons() {
     local current_crontab='' rendered_crontab='' line
-    local removed=0 cron_cmd="${GEODATA_PATH}"
+    local removed=0 shell_cmd="${GEODATA_PATH}" cron_cmd=''
 
     cmd_exists crontab || return 0
-    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
-        printf -v cron_cmd '%q' "${GEODATA_PATH}"
+    if [[ "${shell_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v shell_cmd '%q' "${GEODATA_PATH}"
     fi
+    cron_cmd="${shell_cmd//%/\\%}"
     current_crontab="$(read_current_crontab)" || return 1
     [[ -n "${current_crontab}" ]] || return 0
 
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        if [[ "${line}" == *"${GEODATA_PATH}"* || "${line}" == *"${cron_cmd}"* ]] ||
+        if [[ "${line}" == *"${GEODATA_PATH}"* || "${line}" == *"${shell_cmd}"* || "${line}" == *"${cron_cmd}"* ]] ||
             is_managed_hy2_ip_cron_line "${line}"; then
             removed=1
             continue
@@ -6341,11 +6557,12 @@ function handler_traffic() {
 function handler_geodata_cron() {
     local IS_QUICK="${1:-0}" # 获取快速模式参数，默认为 0
     local XRAY_STATUS=''
-    local current_crontab='' filtered_crontab='' cron_cmd="${GEODATA_PATH}"
+    local current_crontab='' filtered_crontab='' shell_cmd="${GEODATA_PATH}" cron_cmd=''
 
-    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
-        printf -v cron_cmd '%q' "${GEODATA_PATH}"
+    if [[ "${shell_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v shell_cmd '%q' "${GEODATA_PATH}"
     fi
+    cron_cmd="${shell_cmd//%/\\%}"
 
     # 从脚本配置中检查 Xray 状态 (版本)
     XRAY_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')" || return 1
@@ -6355,11 +6572,16 @@ function handler_geodata_cron() {
         # 如果非快速模式且 cron 已存在，则移除
         if [[ "${IS_QUICK}" == "0" ]] &&
             { printf '%s\n' "${current_crontab}" | grep -Fq -- "${GEODATA_PATH}" ||
+                printf '%s\n' "${current_crontab}" | grep -Fq -- "${shell_cmd}" ||
                 printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; }; then
             # 移除现有的 GeoData Cron 任务
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${GEODATA_PATH}" || true)"
-            if [[ "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
+            if [[ "${shell_cmd}" != "${GEODATA_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${shell_cmd}" || true)"
+            fi
+            if [[ "${cron_cmd}" != "${shell_cmd}" && "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
                 filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
                     grep -Fv -- "${cron_cmd}" || true)"
             fi
@@ -6375,11 +6597,15 @@ function handler_geodata_cron() {
             chmod a+x "${GEODATA_PATH}" || return 1
             # 先更新 GeoData，失败时保持原有 Cron 状态不变。
             echo -e "${GREEN}[$(t '.title.tip')] ${NC}$(t ".${CUR_FILE}.geodata.update")" >&2
-            "${GEODATA_PATH}" || return 1
+            SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_PATH}" "${GEODATA_PATH}" || return 1
             # 添加新的 GeoData Cron 任务 (每天 6:30 执行)，仅替换脚本自身条目，保留其余 crontab 内容
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${GEODATA_PATH}" || true)"
-            if [[ "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
+            if [[ "${shell_cmd}" != "${GEODATA_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${shell_cmd}" || true)"
+            fi
+            if [[ "${cron_cmd}" != "${shell_cmd}" && "${cron_cmd}" != "${GEODATA_PATH}" ]]; then
                 filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
                     grep -Fv -- "${cron_cmd}" || true)"
             fi
@@ -6848,8 +7074,13 @@ function handler_nginx_install() {
 # 返回值: 无 (通过调用 nginx.sh 脚本执行更新)
 # =============================================================================
 function handler_nginx_update() {
+    local version=''
     # 调用 nginx.sh 更新 Nginx；其 update 分支会同时刷新 systemd 服务配置。
-    bash "${NGINX_PATH}" --update
+    bash "${NGINX_PATH}" --update || return 1
+    if version="$(nginx_candidate_version /usr/sbin/nginx 2>/dev/null)" && [[ -n "${version}" ]]; then
+        SCRIPT_CONFIG="$(jq --arg version "${version}" '.nginx.version = $version' <<<"${SCRIPT_CONFIG}")" || return 1
+        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+    fi
 }
 
 # =============================================================================
@@ -6882,18 +7113,24 @@ function handler_nginx_cron() {
     local NGINX_STATUS="$(echo "${SCRIPT_CONFIG}" | jq -r '.nginx.version')"
     # 如果 Nginx 已安装
     if [[ -n "${NGINX_STATUS}" ]]; then
-        local current_crontab filtered_crontab cron_cmd="${NGINX_PATH}"
-        if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
-            printf -v cron_cmd '%q' "${NGINX_PATH}"
+        local current_crontab filtered_crontab shell_cmd="${NGINX_PATH}" cron_cmd=''
+        if [[ "${shell_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+            printf -v shell_cmd '%q' "${NGINX_PATH}"
         fi
+        cron_cmd="${shell_cmd//%/\\%}"
         current_crontab="$(read_current_crontab)" || return 1
         # 检查是否存在 Nginx 更新的 Cron 任务
         if printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}" ||
+            printf '%s\n' "${current_crontab}" | grep -Fq -- "${shell_cmd}" ||
             printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; then
             # 移除现有的 Nginx Cron 任务
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${NGINX_PATH}" || true)"
-            if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+            if [[ "${shell_cmd}" != "${NGINX_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${shell_cmd}" || true)"
+            fi
+            if [[ "${cron_cmd}" != "${shell_cmd}" && "${cron_cmd}" != "${NGINX_PATH}" ]]; then
                 filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
                     grep -Fv -- "${cron_cmd}" || true)"
             fi
@@ -6910,7 +7147,11 @@ function handler_nginx_cron() {
             # 添加新的 Nginx 更新 Cron 任务 (每天 3:00 执行)，仅替换脚本自身条目，保留其余 crontab 内容
             filtered_crontab="$(printf '%s\n' "${current_crontab}" |
                 grep -Fv -- "${NGINX_PATH}" || true)"
-            if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+            if [[ "${shell_cmd}" != "${NGINX_PATH}" ]]; then
+                filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+                    grep -Fv -- "${shell_cmd}" || true)"
+            fi
+            if [[ "${cron_cmd}" != "${shell_cmd}" && "${cron_cmd}" != "${NGINX_PATH}" ]]; then
                 filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
                     grep -Fv -- "${cron_cmd}" || true)"
             fi
@@ -6925,21 +7166,27 @@ function handler_nginx_cron() {
 }
 
 function handler_disable_nginx_cron() {
-    local current_crontab filtered_crontab cron_cmd="${NGINX_PATH}"
+    local current_crontab filtered_crontab shell_cmd="${NGINX_PATH}" cron_cmd=''
 
-    if [[ "${cron_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
-        printf -v cron_cmd '%q' "${NGINX_PATH}"
+    if [[ "${shell_cmd}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
+        printf -v shell_cmd '%q' "${NGINX_PATH}"
     fi
+    cron_cmd="${shell_cmd//%/\\%}"
     cmd_exists crontab || return 0
     current_crontab="$(read_current_crontab)" || return 1
     if ! printf '%s\n' "${current_crontab}" | grep -Fq -- "${NGINX_PATH}" &&
+        ! printf '%s\n' "${current_crontab}" | grep -Fq -- "${shell_cmd}" &&
         ! printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_cmd}"; then
         return 0
     fi
 
     filtered_crontab="$(printf '%s\n' "${current_crontab}" |
         grep -Fv -- "${NGINX_PATH}" || true)"
-    if [[ "${cron_cmd}" != "${NGINX_PATH}" ]]; then
+    if [[ "${shell_cmd}" != "${NGINX_PATH}" ]]; then
+        filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
+            grep -Fv -- "${shell_cmd}" || true)"
+    fi
+    if [[ "${cron_cmd}" != "${shell_cmd}" && "${cron_cmd}" != "${NGINX_PATH}" ]]; then
         filtered_crontab="$(printf '%s\n' "${filtered_crontab}" |
             grep -Fv -- "${cron_cmd}" || true)"
     fi
@@ -7392,7 +7639,15 @@ function render_managed_site_domain() {
             sub(/server_name[[:space:]]+[^;]+;/, "server_name               " domain ";")
         }
         { print }
-    ' "${source_file}" >"${output_file}"
+    ' "${source_file}" >"${output_file}" || return 1
+    strip_nginx_ipv6_listen_if_unsupported "${output_file}"
+}
+
+function strip_nginx_ipv6_listen_if_unsupported() {
+    local target_file="$1"
+    [[ -r /proc/net/if_inet6 ]] && return 0
+    [[ -f "${target_file}" && ! -L "${target_file}" ]] || return 0
+    sed -i -E '/^[[:space:]]*listen[[:space:]]+\[::\]:/d' "${target_file}"
 }
 
 # Normalize CDN site listeners after an existing installation is reused. Older
@@ -7503,7 +7758,60 @@ function render_nginx_stream_config() {
             next
         }
         { print }
-    ' "${template}" >"${output_file}"
+    ' "${template}" >"${output_file}" || return 1
+    strip_nginx_ipv6_listen_if_unsupported "${output_file}"
+}
+
+function render_nginx_redirect_config() {
+    local output_file="$1"
+    local config_tag domain='' cdn='' cdn_down=''
+    local template="${CONFIG_DIR}/nginx/conf/conf.d/redirect.conf"
+    local -a domains=()
+
+    config_tag="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -er '.xray.tag | strings')" || return 1
+    case "${config_tag,,}" in
+    sni)
+        domain="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -er '.nginx.domain | strings')" || return 1
+        cdn="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -er '.nginx.cdn | strings')" || return 1
+        valid_domain_filename "${domain}" && valid_domain_filename "${cdn}" || return 1
+        domains=("${domain,,}" "${cdn,,}")
+        ;;
+    cdn)
+        [[ "$(get_cdn_backend)" == 'nginx' ]] || return 1
+        cdn="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -er '.nginx.cdn | strings')" || return 1
+        valid_domain_filename "${cdn}" || return 1
+        domains=("${cdn,,}")
+        cdn_down="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -er '(.nginx.cdnDown // "") | strings')" || return 1
+        if [[ -n "${cdn_down}" ]]; then
+            valid_domain_filename "${cdn_down}" || return 1
+            domains+=("${cdn_down,,}")
+        fi
+        ;;
+    *) return 1 ;;
+    esac
+    [[ -f "${template}" ]] || return 1
+
+    awk -v names="${domains[*]}" '
+        { sub(/\r$/, "") }
+        /^[[:space:]]*server_name[[:space:]]+/ {
+            print "    server_name " names ";"
+            next
+        }
+        { print }
+    ' "${template}" >"${output_file}" || return 1
+    strip_nginx_ipv6_listen_if_unsupported "${output_file}"
+}
+
+function update_nginx_redirect_config() {
+    local redirect_temp
+    mkdir -p -- "${NGINX_CONFIG_DIR}/conf.d" || return 1
+    redirect_temp="$(mktemp "${NGINX_CONFIG_DIR}/conf.d/redirect.conf.tmp.XXXXXX")" || return 1
+    if ! remove_change_domain_transaction_target "${NGINX_CONFIG_DIR}/conf.d/redirect.conf" 'n' ||
+        ! render_nginx_redirect_config "${redirect_temp}" ||
+        ! mv -f -- "${redirect_temp}" "${NGINX_CONFIG_DIR}/conf.d/redirect.conf"; then
+        rm -f -- "${redirect_temp}"
+        return 1
+    fi
 }
 
 function change_domain_transaction_relative_path_is_safe() {
@@ -7511,7 +7819,7 @@ function change_domain_transaction_relative_path_is_safe() {
     local domain
 
     case "${relative_path}" in
-    modules-enabled/stream.conf)
+    modules-enabled/stream.conf | conf.d/redirect.conf)
         return 0
         ;;
     sites-available/*.conf | sites-enabled/*.conf)
@@ -7751,6 +8059,8 @@ function create_change_domain_transaction() {
     done
     if ! snapshot_change_domain_transaction_path \
             "${transaction_dir}" 'modules-enabled/stream.conf' ||
+        ! snapshot_change_domain_transaction_path \
+            "${transaction_dir}" 'conf.d/redirect.conf' ||
         { [[ -n "${new_domain}" ]] && ! snapshot_change_domain_transaction_path \
             "${transaction_dir}" "certs/${new_domain}"; }; then
         cleanup_change_domain_transaction "${transaction_dir}" 2>/dev/null || true
@@ -7911,6 +8221,7 @@ function stage_domain_files() {
                 rm -f -- "${downlink_stream_temp}"
                 return 1
             fi
+            update_nginx_redirect_config || return 1
         fi
         if ! write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"; then
             return 1
@@ -7930,6 +8241,7 @@ function stage_domain_files() {
         if ! cp -f \
                 "${CONFIG_DIR}/nginx/conf/sites-available/${template_domain}.example.com.conf" \
                 "${site_conf}" ||
+            ! strip_nginx_ipv6_listen_if_unsupported "${site_conf}" ||
         # 替换配置文件中的 example.com 为实际域名
             ! sed -i "s|example.com|${new_domain}|g" "${site_conf}" ||
         # 替换配置文件中的 /yourpath 为 xhttp path
@@ -8078,6 +8390,7 @@ function stage_domain_files() {
             rm -f -- "${stream_temp}"
             return 1
         fi
+        update_nginx_redirect_config || return 1
     else
         if ! remove_change_domain_transaction_target \
             "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" 'n'; then
@@ -8371,6 +8684,17 @@ function handler_nginx_config() {
     fi
     # 复制项目中的 Nginx 配置文件到目标目录
     cp -af "${CONFIG_DIR}/nginx/conf/." "${NGINX_CONFIG_DIR}/" || return 1
+    if [[ ! -r /proc/net/if_inet6 ]]; then
+        local ipv6_conf
+        for ipv6_conf in \
+            "${NGINX_CONFIG_DIR}/conf.d/redirect.conf" \
+            "${NGINX_CONFIG_DIR}/conf.d/restrict.conf" \
+            "${NGINX_CONFIG_DIR}/modules-enabled/stream.conf" \
+            "${NGINX_CONFIG_DIR}"/sites-available/*.conf; do
+            [[ -f "${ipv6_conf}" ]] || continue
+            strip_nginx_ipv6_listen_if_unsupported "${ipv6_conf}" || return 1
+        done
+    fi
 
     # Migrate CDN sites created by releases that used TCP :443 listeners.
     # This must run before the first nginx -t so an optional downlink domain
@@ -8650,13 +8974,15 @@ function handler_reverse_config() {
     fi
 
     # 2. 追加 tunnel 协议的 inbound
-    XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson port "${reverse_port}" '
+    local reverse_listen
+    reverse_listen="$(xray_public_listen_address)"
+    XRAY_CONFIG="$(echo "${XRAY_CONFIG}" | jq --argjson port "${reverse_port}" --arg listen "${reverse_listen}" '
         if any(.inbounds[]?; .tag == "reverse-portal") then
-            .inbounds |= map(if .tag == "reverse-portal" then .port = $port else . end)
+            .inbounds |= map(if .tag == "reverse-portal" then .listen = $listen | .port = $port else . end)
         else
             .inbounds += [{
                 "tag": "reverse-portal",
-                "listen": "0.0.0.0",
+                "listen": $listen,
                 "port": $port,
                 "protocol": "tunnel"
             }]
@@ -8815,6 +9141,40 @@ function handler_reverse_share() {
         return 1
     fi
 
+    local vless_encryption='none'
+    local inbound_decryption=''
+    local mldsa65_verify=''
+    if [[ -f "${XRAY_CONFIG_PATH}" ]]; then
+        inbound_decryption="$(jq -r '.inbounds[1].settings.decryption? // ""' "${XRAY_CONFIG_PATH}" 2>/dev/null || true)"
+        if [[ -n "$(jq -r '.inbounds[1].streamSettings.realitySettings.mldsa65Seed? // ""' "${XRAY_CONFIG_PATH}" 2>/dev/null || true)" ]]; then
+            mldsa65_verify="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.mldsa65Verify // ""')"
+        fi
+    else
+        mldsa65_verify="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.mldsa65Verify // ""')"
+    fi
+    if [[ -n "${inbound_decryption}" && "${inbound_decryption}" != 'none' ]]; then
+        vless_encryption="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.vlessEncEncryption // ""')"
+        if [[ -z "${vless_encryption}" || "${vless_encryption}" == 'none' ]]; then
+            log_error "VLESS Encryption client key is missing." >&2
+            return 1
+        fi
+    fi
+
+    local xhttp_extra='{}'
+    if [[ "${current_tag,,}" == "xhttp" ]]; then
+        local xhttp_source="${XRAY_CONFIG_PATH}"
+        [[ -f "${xhttp_source}" ]] || xhttp_source="${SCRIPT_XRAY_DIR}/XHTTP.json"
+        if [[ -f "${xhttp_source}" ]]; then
+            xhttp_extra="$(jq -c '
+                .inbounds[1].streamSettings.xhttpSettings // {} |
+                {xPaddingObfsMode, xPaddingKey, xPaddingHeader, xPaddingPlacement,
+                 xPaddingMethod, uplinkHTTPMethod, sessionIDPlacement,
+                 sessionKey, seqPlacement, seqKey} |
+                with_entries(select(.value != null))
+            ' "${xhttp_source}" 2>/dev/null || printf '{}')"
+        fi
+    fi
+
     # 构造 VLESS outbound settings
     local vless_settings
     if [[ "${current_tag,,}" == "xhttp" ]]; then
@@ -8822,11 +9182,12 @@ function handler_reverse_share() {
             --arg addr "${server_ip}" \
             --argjson port "${xray_port}" \
             --arg uuid "${reverse_uuid}" \
+            --arg enc "${vless_encryption}" \
             '{
                 "address": $addr,
                 "port": $port,
                 "id": $uuid,
-                "encryption": "none",
+                "encryption": $enc,
                 "reverse": {
                     "tag": "reverse-in"
                 }
@@ -8837,12 +9198,13 @@ function handler_reverse_share() {
             --argjson port "${xray_port}" \
             --arg uuid "${reverse_uuid}" \
             --arg flow "xtls-rprx-vision" \
+            --arg enc "${vless_encryption}" \
             '{
                 "address": $addr,
                 "port": $port,
                 "id": $uuid,
                 "flow": $flow,
-                "encryption": "none",
+                "encryption": $enc,
                 "reverse": {
                     "tag": "reverse-in"
                 }
@@ -8856,38 +9218,41 @@ function handler_reverse_share() {
             --arg sn "${server_name}" \
             --arg pbk "${public_key}" \
             --arg sid "${short_id}" \
+            --arg verify "${mldsa65_verify}" \
             --arg path "${xhttp_path}" \
             --arg mode "${xhttp_mode}" \
+            --argjson extra "${xhttp_extra}" \
             '{
                 "network": "xhttp",
                 "security": "reality",
-                "realitySettings": {
+                "realitySettings": ({
                     "serverName": $sn,
                     "publicKey": $pbk,
                     "shortId": $sid,
                     "fingerprint": "chrome",
                     "spiderX": "/"
-                },
-                "xhttpSettings": {
+                } + (if $verify != "" then {"mldsa65Verify": $verify} else {} end)),
+                "xhttpSettings": ({
                     "path": $path,
                     "mode": $mode
-                }
+                } + (if ($extra | length) > 0 then {"extra": $extra} else {} end))
             }')
     else
         stream_settings=$(jq -n \
             --arg sn "${server_name}" \
             --arg pbk "${public_key}" \
             --arg sid "${short_id}" \
+            --arg verify "${mldsa65_verify}" \
             '{
                 "network": "raw",
                 "security": "reality",
-                "realitySettings": {
+                "realitySettings": ({
                     "serverName": $sn,
                     "publicKey": $pbk,
                     "shortId": $sid,
                     "fingerprint": "chrome",
                     "spiderX": "/"
-                }
+                } + (if $verify != "" then {"mldsa65Verify": $verify} else {} end))
             }')
     fi
 
@@ -8926,7 +9291,7 @@ function handler_reverse_share() {
                                 "action": "allow",
                                 "network": "tcp",
                                 "port": $target_port
-                            } + (if $target_is_ip then {ip: $target_host} else {} end)
+                            } + (if $target_is_ip then {ip: [$target_host]} else {} end)
                         )]
                     }
                 },
@@ -8964,6 +9329,14 @@ function handler_quick_install() {
     local transition=''
     current_protocol_uses_nginx && transition=from-nginx
     local quick_install_type="${1:-Vision}" # 获取快速安装类型参数，默认为 Vision
+    case "${quick_install_type,,}" in
+    vision | xhttp | trojan | fallback | mkcp | ss2022)
+        ;;
+    *)
+        log_error "Quick install (--quick) only supports direct single-node protocols (Vision, XHTTP, Trojan, Fallback, mKCP, ss2022); got: ${quick_install_type}" >&2
+        return 1
+        ;;
+    esac
     # Legacy quick installs still collect both post-quantum choices together,
     # before any package installation output begins.
     if [[ "${quick_install_type,,}" == mkcp ]]; then

@@ -304,7 +304,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
     log_test "$(relay_message tcp_testing)" >&2
     if curl --proxy "socks5h://127.0.0.1:${port}" --noproxy '' \
         --connect-timeout 4 --max-time 8 --retry 0 --proto '=https' \
-        --fail --silent 'https://api.ipify.org' >"${work_dir}/egress" 2>/dev/null &&
+        --fail --silent 'https://api64.ipify.org' >"${work_dir}/egress" 2>/dev/null &&
         valid_ip_literal "$(cat "${work_dir}/egress")"; then
         tcp_ok=1
         log_pass "$(relay_message tcp_pass) $(cat "${work_dir}/egress")" >&2

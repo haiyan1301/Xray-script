@@ -491,7 +491,8 @@ function handler_lan_enable() {
         return 0
     fi
     xray_version="$(echo "${SCRIPT_CONFIG}" | jq -r '.xray.version // ""')" || return 1
-    if [[ -z "${xray_version}" ]] || ! command -v xray >/dev/null 2>&1; then
+    if [[ -z "${xray_version}" ]] || ! command -v xray >/dev/null 2>&1 ||
+        [[ ! -f "${XRAY_CONFIG_PATH}" || -L "${XRAY_CONFIG_PATH}" ]]; then
         echo -e "${RED}[LAN]${NC} $(lan_text xray_required)" >&2
         return 1
     fi
