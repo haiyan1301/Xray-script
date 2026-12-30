@@ -96,7 +96,16 @@ def query(value):
     for part in value.split("&"):
         require(bool(part) and "=" in part)
         key, val = part.split("=", 1)
-        key, val = decode(key), decode(val)
+        key = decode(key)
+        # Form-encoded JSON uses '+' between tokens. Decode those spaces
+        # before percent escapes so %2B and literal '+' in credentials, paths
+        # and Base64 fields retain their original meaning.
+        if key == "extra" and "+" in val:
+            try:
+                json.loads(decode(val))
+            except json.JSONDecodeError:
+                val = val.replace("+", " ")
+        val = decode(val)
         require(key not in result)
         result[key] = val
     return result

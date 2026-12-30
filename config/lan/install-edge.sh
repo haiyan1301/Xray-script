@@ -24,17 +24,33 @@ function check_xray_min_version() {
     return 0
 }
 
+function stop_edge_if_active() {
+    local status
+    if systemctl is-active --quiet xray-lan.service; then
+        systemctl stop xray-lan.service
+    else
+        status=$?
+        # Only inactive and unknown units are safe to treat as stopped.
+        [[ "${status}" == 3 || "${status}" == 4 ]]
+    fi
+}
+
 function uninstall_edge() {
     local backup_dir
-    systemctl disable --now xray-lan.service 2>/dev/null || true
+    if [[ -e "${UNIT_FILE}" || -L "${UNIT_FILE}" ]]; then
+        systemctl disable --now xray-lan.service || return 1
+    else
+        stop_edge_if_active || return 1
+    fi
     # 服务此前已停止或启动失败时 ExecStopPost 不会触发，卸载前显式清理残留路由/防火墙/sysctl。
     if [[ -x "${NET_SCRIPT}" && -r "${INSTALL_DIR}/site.json" ]]; then
-        "${NET_SCRIPT}" stop || true
+        "${NET_SCRIPT}" stop || return 1
     fi
     rm -f "${UNIT_FILE}" "${NET_SCRIPT}"
     rm -rf "${INSTALL_DIR}"
     for backup_dir in "${INSTALL_DIR}".bak.*; do
-        [[ -e "${backup_dir}" || -L "${backup_dir}" ]] || continue
+        [[ -d "${backup_dir}" && ! -L "${backup_dir}" &&
+            "${backup_dir#"${INSTALL_DIR}.bak."}" =~ ^[0-9]{8}_[0-9]{6}$ && -f "${backup_dir}/site.json" ]] || continue
         rm -rf -- "${backup_dir}"
     done
     systemctl daemon-reload
@@ -74,12 +90,10 @@ rm -f "${TEST_CONFIG}"
 trap - EXIT
 
 if [[ -d "${INSTALL_DIR}" ]]; then
-    if systemctl is-active --quiet xray-lan.service; then
-        systemctl stop xray-lan.service
-    fi
+    stop_edge_if_active
     # 若旧服务此前异常退出或已停止，覆盖 site.json 前先按旧配置清理残留转发规则与路由。
     if [[ -x "${NET_SCRIPT}" && -r "${INSTALL_DIR}/site.json" ]]; then
-        "${NET_SCRIPT}" stop || true
+        "${NET_SCRIPT}" stop || exit 1
     fi
     cp -a "${INSTALL_DIR}" "${INSTALL_DIR}.bak.$(date +%Y%m%d_%H%M%S)"
 fi
