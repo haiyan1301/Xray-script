@@ -25,3 +25,5 @@ jobs:
             jq empty "$path"
           done < <(git ls-files -z '*.json')
           python3 -m compileall -q lib
+      - name: Run offline lifecycle regressions
+        run: python3 -B -m unittest discover -s regression -v

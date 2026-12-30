@@ -13,6 +13,8 @@
   },
   "firewall": {
     "open": "正在开放防火墙端口",
+    "existing_policy": "已保留现有防火墙策略，请确认允许所需来源访问",
+    "check_cloud": "请检查云安全组是否允许 TCP 80 和 443。SNI 的 QUIC 还需 UDP 443。",
     "ok": "防火墙端口已开放",
     "skip": "未发现受支持的防火墙管理工具，未修改本机防火墙规则",
     "inactive": "已安装的防火墙管理工具未启用，未修改本机防火墙规则",
@@ -25,6 +27,10 @@
     "not_support": "该功能仅适用于当前已安装的 CDN 或 SNI 模式",
     "rollback_fail": "新配置失败后未能完整恢复旧运行状态，请立即检查 Xray 与 Nginx 服务",
     "install_busy": "已有协议安装或重配任务正在运行",
+    "certificate_marker_failed": "未能记录新证书的归属，后续会保留它的续期记录。请手动核对该域名。",
+    "old_sites_cleanup_failed": "部分旧站点或证书未能清理，请检查站点目录、证书副本和 acme.sh 续期记录。",
+    "old_firewall_cleanup_failed": "未能回收全部旧端口规则，请核对本机防火墙和配置中的归属记录。",
+    "nginx_cron_cleanup_failed": "Nginx 已卸载，但更新任务清理失败。请检查 crontab，或运行 bash core/handler.sh --nginx-cron 重试。",
     "post_install_cleanup_fail": "安装已成功，但恢复日志未能清理，已保留在：",
     "share_after_install_fail": "安装已成功，但分享链接生成失败，请稍后从分享菜单重试",
     "tty_required": "当前不是交互式终端，主菜单无法获取选择。请在交互式终端中运行。",
@@ -215,8 +221,7 @@
       "read_ledger_failed": "无法读取防火墙放行记录，已中止卸载（本地配置未被修改）。",
       "close_port_failed": "Xray 已卸载，但未能回收 ${owned_feature} 的防火墙规则。将保留归属记录以便重试。",
       "save_ledger_failed": "Xray 已卸载，但无法保存待清理的防火墙记录。原配置文件已保留。",
-      "legacy_sweep_removed": "已回收历史遗留的防火墙放行规则",
-      "legacy_sweep_failed": "回收历史遗留的防火墙放行规则失败",
+      "legacy_rule_kept": "已有防火墙规则缺少归属记录，已保留，请手动核对",
       "warp_start": "正在清理 WARP 容器、镜像与注册数据",
       "warp_success": "WARP 容器、镜像与注册数据已清理",
       "warp_fail": "WARP 清理未完全成功，请检查 Docker 容器/镜像与数据目录"
@@ -304,7 +309,9 @@
       "install_mode_compile": "本地从源码编译 (较慢，需要编译工具)",
       "install_mode_invalid": "请选择 1 或 2",
       "version_detect_fail": "无法读取 Nginx 版本；预编译二进制可能与当前系统不兼容",
-      "path_invalid": "XHTTP 路径无效。Nginx 路径段不能以点开头。",
+      "path_invalid": "XHTTP 路径无效。路径段不能以点开头，也不能命中 Nginx 的 limit.conf 拦截规则。",
+      "in_use": "当前协议仍依赖 Nginx。请先切换协议或卸载 Xray。",
+      "purge_firewall": "Nginx 已卸载，未能回收的入口规则仍保留在防火墙账本中。",
       "domain_invalid": "域名无效或过长（用作文件名时不得超过 ${DOMAIN_FILENAME_MAX_LENGTH} 个字符）：",
       "path_sync_fail": "同步受管 Nginx XHTTP 路径失败：",
       "config_invalid": "Nginx 配置校验失败",
@@ -760,12 +767,14 @@
       "reset": {
         "previous_pending": "检测到未完成的 WARP 重置事务，正在自动恢复",
         "registration_delete_warn": "无法注销旧 WARP 设备（容器不可执行或命令失败），旧设备可能残留在 Cloudflare",
+        "retire_pending": "WARP 设备清理待重试。请在安装目录运行 bash service/docker.sh --retry-warp-retirements。已隔离的注册数据目录",
         "cleanup_warn": "WARP 重置已提交，但旧事务工件清理未完成，将在下次重置时自动清理",
         "rollback_failed": "WARP 重置回滚未完成，事务工件已保留"
       },
       "purge": {
         "start": "正在清理 WARP 容器、镜像与注册数据",
         "success": "WARP 容器、镜像与注册数据已清理",
+        "retry": "WARP 清理未完成。请确认 Docker 可用后执行下方命令。请保护以下目录中可能残留的注册凭据",
         "fail": "WARP 清理未完全成功，请手动检查"
       },
       "log_driver_unsupported": "当前 WARP 容器日志驱动不是 json-file，已跳过日志清理",

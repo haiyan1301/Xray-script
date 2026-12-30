@@ -10,7 +10,7 @@
 #
 # 账本条目结构（core/handler.sh 的 normalize_and_validate_xray_state 校验）:
 #   {feature, backend, port, protocol, ipv4, ipv6}
-#   - feature: 稳定标识（'xray' / 'node:<tag>' / 'lan' / 'reverse'），卸载与回滚按它精确匹配
+#   - feature: 当前归属（'xray' / 'nginx' / 'node:<tag>' / 'lan' / 'reverse'）
 #   - backend: ufw | firewalld | iptables
 #   - ipv4/ipv6: 仅 iptables 后端有意义，记录本次实际插入的地址族，回滚时只删自己插的
 #
@@ -137,7 +137,7 @@ function firewall_ledger_rules() {
 # =============================================================================
 # 函数名称: firewall_ledger_port_owned
 # 功能描述: 判断某个端口/协议是否已被账本中任意 feature 接管。
-#           历史遗留回收用它跳过已记账的端口，避免与账本重复回收。
+#           历史规则提示用它跳过已记账的端口。
 # 参数:
 #   $1: port  $2: protocol
 # 返回值: 0-已被接管 1-未被接管
@@ -203,12 +203,13 @@ function firewall_ledger_drop() {
 # 返回值: 总是 0
 # =============================================================================
 function firewall_ledger_delta() {
+    # 后端规则没有 feature 字段。切换协议仅变更归属时，回滚不能撤销原有的放行。
     jq -n \
         --argjson previous "$1" \
         --argjson candidate "$2" '
         [($candidate.xray.firewallRules // [])[] as $rule |
             select(any(($previous.xray.firewallRules // [])[]?;
-                .feature == $rule.feature and .backend == $rule.backend and
+                .backend == $rule.backend and
                 .port == $rule.port and .protocol == $rule.protocol
             ) | not) | $rule]
     ' 2>/dev/null || echo '[]'
@@ -302,8 +303,8 @@ function firewall_rule_remove_fields() {
         command -v firewall-cmd &>/dev/null || return 1
         [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
         if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
-            firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 &&
-                firewall-cmd --reload >/dev/null 2>&1
+            firewall-cmd --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 &&
+                firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1
         else
             query_status=$?
             [[ "${query_status}" -eq 1 ]] || return 1
@@ -366,10 +367,8 @@ function firewall_rule_restore() {
     firewalld)
         command -v firewall-cmd &>/dev/null || return 1
         [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
-        if ! firewall-cmd --permanent --query-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1; then
-            firewall-cmd --permanent --add-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1 &&
-                firewall-cmd --reload >/dev/null 2>&1
-        fi
+        firewall-cmd --permanent --add-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1 &&
+            firewall-cmd --add-port="${_FW_PORT}"/"${_FW_PROTOCOL}" >/dev/null 2>&1
         ;;
     iptables)
         if [[ "${_FW_IPV4}" == 'true' ]]; then
@@ -407,10 +406,100 @@ function firewall_rules_restore() {
 # 高层 API（调用方只应使用这一层）
 # =============================================================================
 
+# 回滚运行配置或域名事务时只撤销新增放行。删除失败的规则须留在恢复后的账本中。
+function firewall_rollback_config() {
+    local previous="$1" candidate="$2" added rule failed='[]'
+    added="$(firewall_ledger_delta "${previous}" "${candidate}")" || return 1
+    while IFS= read -r rule; do
+        [[ -n "${rule}" ]] || continue
+        if ! firewall_rule_remove "${rule}"; then
+            firewall_rule_restore "${rule}" || true
+            failed="$(jq --argjson rule "${rule}" '. + [$rule]' <<<"${failed}")" || return 1
+        fi
+    done < <(jq -c '.[]' <<<"${added}")
+    if [[ "${failed}" == '[]' ]]; then
+        printf '%s\n' "${previous}"
+    else
+        echo 'Some newly opened firewall rules could not be removed; ownership records were retained.' >&2
+        jq --argjson failed "${failed}" '.xray.firewallRules += $failed' <<<"${previous}"
+    fi
+}
+
+# 检查目标端口上的现有策略，包括来源限制和拒绝规则。命中时输出 keep，
+# 没有匹配则不输出。查询失败须中止，不能把读不到的白名单当作空白。
+function firewall_port_policy() {
+    local backend="$1" port="$2" protocol="$3" status="${4:-}" service='' command_name
+    local permanent
+    if [[ "${protocol}" == tcp ]]; then
+        case "${port}" in
+        80) service=http ;;
+        443) service=https ;;
+        esac
+    fi
+    case "${backend}" in
+    ufw)
+        [[ -n "${status}" ]] || status="$(LC_ALL=C ufw status 2>/dev/null)" || return 1
+        # UFW 可显示端口、应用配置名、接口及 IPv6 标记，只匹配入站的目的端。
+        awk -v p="${port}" -v proto="${protocol}" -v service="${service}" '
+            /[[:space:]](ALLOW|LIMIT|DENY|REJECT)[[:space:]]/ && !/ (OUT|FWD) / {
+                sub(/[[:space:]]+(ALLOW|LIMIT|DENY|REJECT)[[:space:]].*/, "")
+                if (service == "http" && /^(Apache|WWW)( \(v6\))?$/) { print "keep"; exit }
+                if (service && /^(Nginx|Apache|WWW) / &&
+                    ($2 == "Full" || tolower($2) == service ||
+                     (service == "https" && $2 == "Secure"))) { print "keep"; exit }
+                for (i = 1; i <= NF; i++) {
+                    split($i, spec, "/")
+                    if (spec[2] && spec[2] != proto) continue
+                    n = split(spec[1], ports, ",")
+                    for (j = 1; j <= n; j++) {
+                        if (ports[j] !~ /^[0-9]+(:[0-9]+)?$/) continue
+                        k = split(ports[j], range, ":")
+                        if (range[1]+0 <= p && p <= range[k]+0) { print "keep"; exit }
+                    }
+                }
+            }' <<<"${status}"
+        ;;
+    firewalld)
+        # 除独立端口外，服务名和 rich rule 也可放行特定来源。
+        status="$(LC_ALL=C firewall-cmd --list-all 2>/dev/null)" || return 1
+        permanent="$(LC_ALL=C firewall-cmd --permanent --list-all 2>/dev/null)" || return 1
+        status+=$'\n'"${permanent}"
+        if grep -Eq "(^|[[:space:]])${port}/${protocol}([[:space:]]|$)|port=\"${port}\" protocol=\"${protocol}\"" <<<"${status}" ||
+            { [[ -n "${service}" ]] && grep -Eq "(^|[[:space:]])${service}([[:space:]]|$)|service name=\"${service}\"" <<<"${status}"; }; then
+            echo keep
+        fi
+        ;;
+    iptables)
+        for command_name in iptables ip6tables; do
+            [[ "${command_name}" != ip6tables || -r /proc/net/if_inet6 ]] || continue
+            command -v "${command_name}" &>/dev/null || continue
+            status="$("${command_name}" -S INPUT 2>/dev/null)" || return 1
+            # 无限制的标准 ACCEPT 交给各地址族的 -C 精确匹配，允许补回缺失的另一族。
+            if awk -v p="${port}" -v proto="${protocol}" '
+                $0 ~ ("^-A INPUT -p " proto " (-m " proto " )?--dport " p " -j ACCEPT$") { next }
+                $1 == "-A" && $2 == "INPUT" && index($0, " -p " proto " ") {
+                    for (i = 3; i < NF; i++) if ($i ~ /^--dports?$/) {
+                        n = split($(i+1), ports, ",")
+                        for (j = 1; j <= n; j++) {
+                            k = split(ports[j], range, ":")
+                            if (range[1]+0 <= p && p <= range[k]+0) found = 1
+                        }
+                    }
+                }
+                END {exit !found}' <<<"${status}"; then
+                echo keep
+                return 0
+            fi
+        done
+        ;;
+    *) return 1 ;;
+    esac
+}
+
 # =============================================================================
 # 函数名称: firewall_owned_open
 # 功能描述: 放行一个端口并记账本。
-#           - 账本里已有同 feature/port/protocol 的记录：只做幂等补偿；
+#           - 账本里已有同 port/protocol 的记录：补偿缺失的规则并交接归属；
 #           - 后端里规则已存在（先于本脚本存在）：视为已放行，但不记账本，
 #             因为无权在卸载时删除别人的规则；
 #           - 后端未启用 / 没有后端：告警后返回 0（不视为失败）；
@@ -424,7 +513,7 @@ function firewall_owned_open() {
     local port="$2"
     local protocol="$3"
     local backend='' ipv4=false ipv6=false rule existing_rule
-    local ufw_status firewalld_status previous_script_config
+    local policy updated_config previous_script_config ufw_status firewalld_status existence=0 partial=0
 
     [[ -n "${feature}" ]] || return 1
     # 字符串层先归一化再算术，理由同 core/check.sh 的 check_port：20 位十进制串在
@@ -438,21 +527,37 @@ function firewall_owned_open() {
     ((port >= 1 && port <= 65535)) || return 1
     [[ "${protocol}" =~ ^(tcp|udp)$ ]] || return 1
     existing_rule="$(echo "${SCRIPT_CONFIG}" | jq -cr \
-        --arg feature "${feature}" --argjson port "${port}" --arg protocol "${protocol}" \
-        '[.xray.firewallRules[]? | select(.feature == $feature and .port == $port and .protocol == $protocol)][0] // empty')" ||
+        --argjson port "${port}" --arg protocol "${protocol}" \
+        '[.xray.firewallRules[]? | select(.port == $port and .protocol == $protocol)][0] // empty')" ||
         return 1
     if [[ -n "${existing_rule}" ]]; then
-        firewall_rule_restore "${existing_rule}"
-        return $?
+        firewall_rule_exists "${existing_rule}" || existence=$?
+        [[ "${existence}" != 2 ]] || return 1
+        if [[ "${existence}" == 1 || "${_FW_BACKEND}" == iptables ]]; then
+            policy="$(firewall_port_policy "${_FW_BACKEND}" "${port}" "${protocol}")" || return 1
+            if [[ -n "${policy}" ]]; then
+                log_warn "$(t '.firewall.existing_policy') ${port}/${protocol}" >&2
+            else
+                firewall_rule_restore "${existing_rule}" || return 1
+            fi
+        fi
+        if [[ "$(jq -r '.feature' <<<"${existing_rule}")" != "${feature}" ]]; then
+            updated_config="$(jq --argjson rule "${existing_rule}" --arg feature "${feature}" '
+                (.xray.firewallRules[] | select(. == $rule)).feature = $feature
+            ' <<<"${SCRIPT_CONFIG}")" || return 1
+            write_config "${updated_config}" "${SCRIPT_CONFIG_PATH}" || return 1
+            SCRIPT_CONFIG="${updated_config}"
+        fi
+        return 0
     fi
 
     log_config "$(t '.firewall.open') ${feature} ${port}/${protocol}" >&2
     if command -v ufw &>/dev/null; then
-        ufw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
+        ufw_status="$(LC_ALL=C ufw status 2>/dev/null)" || return 1
         if grep -Eiq '^Status:[[:space:]]+active([[:space:]]|$)' <<<"${ufw_status}"; then
-            if grep -Eq "^${port}/${protocol}[[:space:]]+ALLOW([[:space:]]|$)" <<<"${ufw_status}"; then
-                # 规则先于本脚本存在：不记入账本，卸载时也不会删除它。
-                log_info "$(t '.firewall.ok') ${port}/${protocol}" >&2
+            policy="$(firewall_port_policy ufw "${port}" "${protocol}" "${ufw_status}")" || return 1
+            if [[ -n "${policy}" ]]; then
+                log_warn "$(t '.firewall.existing_policy') ${port}/${protocol}" >&2
                 return 0
             fi
             if ! ufw allow "${port}"/"${protocol}" >/dev/null 2>&1; then
@@ -473,18 +578,31 @@ function firewall_owned_open() {
         if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
             log_info "$(t '.firewall.ok') ${port}/${protocol}" >&2
             return 0
+        else
+            [[ "$?" == 1 ]] || return 1
+        fi
+        policy="$(firewall_port_policy firewalld "${port}" "${protocol}")" || return 1
+        if [[ -n "${policy}" ]]; then
+            log_warn "$(t '.firewall.existing_policy') ${port}/${protocol}" >&2
+            return 0
         fi
         if ! firewall-cmd --permanent --add-port="${port}"/"${protocol}" >/dev/null 2>&1; then
             _firewall_fail "${port}" "${protocol}"
             return 1
         fi
-        if ! firewall-cmd --reload >/dev/null 2>&1; then
-            firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 || true
-            _firewall_fail "${port}" "${protocol}"
-            return 1
+        # 逐条修改运行时规则。全量 reload 会清空管理员未持久化的白名单。
+        if ! firewall-cmd --add-port="${port}"/"${protocol}" >/dev/null 2>&1; then
+            _firewall_fail "${port}" "${protocol}" || true
+            firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 && return 1
+            partial=1
         fi
         backend='firewalld'
     elif command -v iptables &>/dev/null; then
+        policy="$(firewall_port_policy iptables "${port}" "${protocol}")" || return 1
+        if [[ -n "${policy}" ]]; then
+            log_warn "$(t '.firewall.existing_policy') ${port}/${protocol}" >&2
+            return 0
+        fi
         if ! iptables -C INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
             if ! iptables -I INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
                 _firewall_fail "${port}" "${protocol}"
@@ -492,10 +610,15 @@ function firewall_owned_open() {
             fi
             ipv4=true
         fi
-        if command -v ip6tables &>/dev/null &&
+        if [[ -r /proc/net/if_inet6 ]] && command -v ip6tables &>/dev/null &&
             ! ip6tables -C INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
             if ip6tables -I INPUT -p "${protocol}" --dport "${port}" -j ACCEPT 2>/dev/null; then
                 ipv6=true
+            else
+                _firewall_fail "${port}" "${protocol}" || true
+                [[ "${ipv4}" == true ]] || return 1
+                iptables -D INPUT -p "${protocol}" --dport "${port}" -j ACCEPT >/dev/null 2>&1 && return 1
+                partial=1
             fi
         fi
         if [[ "${ipv4}" != 'true' && "${ipv6}" != 'true' ]]; then
@@ -526,6 +649,8 @@ function firewall_owned_open() {
         # 删除失败时保留内存中的归属记录，交给外层状态事务重试或落盘。
         return 1
     fi
+    # 单个地址族或持久化规则未能撤销。先留下归属，再由外层事务重试。
+    [[ "${partial}" == 0 ]] || return 1
     log_info "$(t '.firewall.ok') ${port}/${protocol}" >&2
 }
 

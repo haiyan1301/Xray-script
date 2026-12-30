@@ -13,6 +13,8 @@
   },
   "firewall": {
     "open": "Opening firewall port",
+    "existing_policy": "Existing firewall policy preserved. Check that the intended clients can reach",
+    "check_cloud": "Check cloud security group rules for TCP 80 and 443. SNI also needs UDP 443 for QUIC.",
     "ok": "Firewall port is open",
     "skip": "No supported firewall manager was found; no local firewall rule was changed",
     "inactive": "The installed firewall manager is inactive; no local firewall rule was changed",
@@ -25,6 +27,10 @@
     "not_support": "This feature is available only when CDN or SNI mode is currently installed",
     "rollback_fail": "The previous runtime could not be fully restored after the new configuration failed; check Xray and Nginx immediately",
     "install_busy": "Another protocol installation or reconfiguration is already running",
+    "certificate_marker_failed": "Could not record ownership of the issued certificate. Its renewal record will be retained for manual review.",
+    "old_sites_cleanup_failed": "Some old sites or certificates could not be removed. Check site files, deployed certificates and acme.sh renewal records.",
+    "old_firewall_cleanup_failed": "Some old port rules could not be removed. Check the host firewall and recorded ownership.",
+    "nginx_cron_cleanup_failed": "Nginx was removed, but its update job could not be removed. Check crontab or run bash core/handler.sh --nginx-cron to retry.",
     "post_install_cleanup_fail": "Installation succeeded, but a recovery journal could not be cleaned up and was retained at:",
     "share_after_install_fail": "Installation succeeded, but share-link generation failed; retry from the Share menu",
     "tty_required": "Not an interactive terminal; the main menu cannot read a selection. Run it from an interactive terminal.",
@@ -215,8 +221,7 @@
       "read_ledger_failed": "Failed to read the owned firewall ledger; purge aborted (local state unchanged).",
       "close_port_failed": "Xray was removed, but firewall cleanup failed for ${owned_feature}. Ownership records will be kept for retry.",
       "save_ledger_failed": "Xray was removed, but the pending firewall rules could not be saved. The original configuration file was preserved.",
-      "legacy_sweep_removed": "Removed a legacy firewall rule",
-      "legacy_sweep_failed": "Failed to remove a legacy firewall rule",
+      "legacy_rule_kept": "An existing firewall rule has no ownership record. Kept for manual review",
       "warp_start": "Cleaning up WARP container, image and registration data",
       "warp_success": "WARP container, image and registration data removed",
       "warp_fail": "WARP cleanup was incomplete; check Docker containers/images and the data directory"
@@ -304,7 +309,9 @@
       "install_mode_compile": "Compile from source locally (slow, requires build tools)",
       "install_mode_invalid": "Select 1 or 2",
       "version_detect_fail": "Unable to read the Nginx version; the prebuilt binary may be incompatible with this system",
-      "path_invalid": "Invalid XHTTP path. Nginx path segments cannot start with a dot.",
+      "path_invalid": "Invalid XHTTP path. Avoid segments starting with a dot and paths blocked by Nginx limit.conf.",
+      "in_use": "The active protocol requires Nginx. Switch protocols or remove Xray first.",
+      "purge_firewall": "Nginx was removed. Unreleased ingress rules remain in the firewall ledger.",
       "domain_invalid": "Invalid or too-long domain (must not exceed ${DOMAIN_FILENAME_MAX_LENGTH} characters when used as a filename): ",
       "path_sync_fail": "Failed to synchronize the managed Nginx XHTTP path:",
       "config_invalid": "Nginx configuration validation failed",
@@ -760,12 +767,14 @@
       "reset": {
         "previous_pending": "An unfinished WARP reset transaction was detected; recovering automatically",
         "registration_delete_warn": "Could not deregister the old WARP device (container not executable or command failed); the old device may remain on Cloudflare",
+        "retire_pending": "WARP device cleanup is pending. Run bash service/docker.sh --retry-warp-retirements from the installation directory. Isolated credentials are in",
         "cleanup_warn": "WARP reset committed, but old transaction artifacts were not fully cleaned up; they will be cleaned on the next reset",
         "rollback_failed": "WARP reset rollback was incomplete; transaction artifacts were retained"
       },
       "purge": {
         "start": "Cleaning up WARP container, image and registration data",
         "success": "WARP container, image and registration data removed",
+        "retry": "WARP cleanup is incomplete. Check Docker and run the command below. Protect any remaining credentials in",
         "fail": "WARP cleanup was incomplete; check manually"
       },
       "log_driver_unsupported": "WARP container log driver is not json-file; log cleanup skipped",

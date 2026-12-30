@@ -372,3 +372,16 @@ function parse_yes_no() {
     *) return 1 ;;
     esac
 }
+
+# Match the actual job, not arbitrary commands or comments mentioning its path.
+function is_managed_nginx_cron_line() {
+    local line="$1" path="$2" escaped command
+    [[ "${line}" == "0 3 * * * "* ]] || return 1
+    command="${line#'0 3 * * * '}"
+    command="${command#bash }"
+    command="${command%' >/dev/null 2>&1'}"
+    command="${command% --brotli}"
+    printf -v escaped '%q' "${path}"
+    [[ "${command}" == "${path} --update" || "${command}" == "${escaped} --update" ||
+        "${command}" == "${escaped//%/\\%} --update" ]]
+}

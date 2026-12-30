@@ -471,7 +471,7 @@ function handler_lan_add_site() {
         SCRIPT_CONFIG="${previous_script_config}"
         return 1
     }
-    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" || return 1
+    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh || return 1
     if ! handler_lan_export_all; then
         echo -e "${YELLOW}[LAN]${NC} $(lan_text export_failed)" >&2
     fi
@@ -629,7 +629,7 @@ function handler_lan_enable() {
         SCRIPT_CONFIG="${previous_script_config}"
         return 1
     }
-    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" || return 1
+    apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh || return 1
     if ! handler_lan_export_all; then
         echo -e "${YELLOW}[LAN]${NC} $(lan_text export_failed)" >&2
     fi
@@ -652,7 +652,7 @@ function handler_lan_disable() {
             "${previous_script_config}" 'lan' "${port}" tcp || true
         return 1
     }
-    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         firewall_owned_restore_feature \
             "${previous_script_config}" 'lan' "${port}" tcp || true
         return 1
@@ -747,7 +747,7 @@ function handler_lan_remove_site() {
         return 1
     }
     if [[ "${enabled}" -eq 1 ]]; then
-        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+        if ! apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
             if [[ "${close_firewall}" -eq 1 ]]; then
                 firewall_owned_restore_feature \
                     "${previous_script_config}" 'lan' "${port}" tcp || true

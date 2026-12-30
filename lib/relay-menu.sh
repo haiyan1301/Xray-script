@@ -53,7 +53,7 @@ function relay_store_state() {
     }
     candidate="$(printf '%s\n' "${SCRIPT_CONFIG}" | jq --argjson relay "${relay}" '.xray.relay = $relay')" || return 1
     SCRIPT_CONFIG="${candidate}"
-    if apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}"; then
+    if apply_xray_state_transaction "${previous_script_config}" "${previous_xray_config}" refresh; then
         log_config "$(relay_message saved)" >&2
         return 0
     fi

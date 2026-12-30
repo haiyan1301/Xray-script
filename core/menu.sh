@@ -208,10 +208,18 @@ function _cron_status_tag() {
     if cmd_exists crontab; then
         current_crontab="$(LC_ALL=C crontab -l 2>/dev/null || true)"
     fi
-    if [[ -n "${current_crontab}" ]] &&
-        { printf '%s\n' "${current_crontab}" | grep -Fq -- "${raw_path}" ||
-            printf '%s\n' "${current_crontab}" | grep -Fq -- "${escaped_path}" ||
-            printf '%s\n' "${current_crontab}" | grep -Fq -- "${cron_path}"; }; then
+    local active=0 line
+    while IFS= read -r line; do
+        if [[ "${raw_path}" == */service/nginx.sh ]]; then
+            is_managed_nginx_cron_line "${line}" "${raw_path}" || continue
+        elif [[ "${line}" != *"${raw_path}"* && "${line}" != *"${escaped_path}"* &&
+            "${line}" != *"${cron_path}"* ]]; then
+            continue
+        fi
+        active=1
+        break
+    done <<<"${current_crontab}"
+    if [[ "${active}" == 1 ]]; then
         printf '[%s%s%s]\n' "${GREEN}" "$(t ".${CUR_FILE}.status.enabled")" "${NC}"
     else
         printf '[%s%s%s]\n' "${RED}" "$(t ".${CUR_FILE}.status.disabled")" "${NC}"

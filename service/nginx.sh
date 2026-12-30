@@ -71,6 +71,7 @@ source "${PROJECT_ROOT}/lib/system.sh"
 # service/ssl.sh 共用，见 lib/transaction.sh。
 source "${PROJECT_ROOT}/lib/transaction.sh"
 source "${PROJECT_ROOT}/lib/nginx.sh"
+source "${PROJECT_ROOT}/lib/runtime-guard.sh" || exit 1
 
 # 创建一个唯一的临时目录用于编译工作，并在脚本退出时清理
 # 如果创建失败则退出脚本
@@ -79,6 +80,7 @@ readonly TMPFILE_DIR="$(mktemp -d -p "${PROJECT_ROOT}" -t nginxtemp.XXXXXXXX)" |
 # 定义 Nginx 和其日志的安装/存储路径
 readonly NGINX_PATH="/usr/local/nginx"   # Nginx 安装主目录
 readonly NGINX_LOG_PATH="/var/log/nginx" # Nginx 日志目录
+readonly NGINX_PENDING_DIR="${NGINX_PATH}/.xray-script-service-pending"
 
 # --- 全局变量声明 ---
 # 声明用于存储是否启用 Brotli 模块选项、语言参数和国际化数据的全局变量
@@ -466,8 +468,16 @@ function nginx_build_is_current() {
         '.method == $method and .inputs == $inputs and .binary == $binary' "${record}" >/dev/null
 }
 
+function mark_nginx_service_pending() {
+    [[ ! -L "${NGINX_PENDING_DIR}" ]] || return 1
+    [[ -d "${NGINX_PENDING_DIR}" ]] || mkdir -m 700 -- "${NGINX_PENDING_DIR}"
+}
+
 function record_nginx_build() {
     local method="$1" inputs="$2" version="$3" hash temp
+    # The build can be current while installation of its unit or shared socket
+    # permissions still needs a retry. Persist this before publishing the hash.
+    mark_nginx_service_pending || return 1
     hash="$(sha256sum -- "${NGINX_PATH}/sbin/nginx")" || return 1
     temp="$(mktemp "${NGINX_PATH}/.build.XXXXXX")" || return 1
     if ! jq -n --arg method "${method}" --arg inputs "${inputs}" --arg binary "${hash%% *}" --arg version "${version}" \
@@ -678,8 +688,9 @@ function prebuilt_install() {
           select(.name | test("^[0-9]{8}-[0-9]{6}-nginx-[0-9]+[.][0-9]+[.][0-9]+-boringssl-[0-9]{8}-[0-9a-f]{12}" +
               (if $arch == "amd64" then "(-amd64)?" else "-arm64" end) + "[.]tar[.]gz$"))][0] // empty
     ' <<<"${release_info}")" || print_error "$(t '.nginx.prebuilt.no_release')"
-    archive_name="$(jq -er '.name' <<<"${asset}")" || return 1
-    download_url="$(jq -er '.browser_download_url' <<<"${asset}")" || return 1
+    archive_name="$(jq -er '.name' <<<"${asset}")" || print_error "$(t '.nginx.prebuilt.no_release')"
+    download_url="$(jq -er '.browser_download_url' <<<"${asset}")" ||
+        print_error "$(t '.nginx.prebuilt.digest_failed')"
     digest="$(jq -er '.digest | select(type == "string")' <<<"${asset}")" || digest=''
     release_dir="${archive_name%.tar.gz}"
     if [[ ! "${archive_name}" =~ ^[0-9]{8}-[0-9]{6}-nginx-([0-9]+\.[0-9]+\.[0-9]+)-boringssl-[0-9]{8}-[a-f0-9]{12}(-amd64|-arm64)?\.tar\.gz$ ]]; then
@@ -789,7 +800,6 @@ CONFEOF
         NGINX_CHANGED=1
     fi
     record_nginx_build prebuilt "${inputs}" "${candidate_version}" || return 1
-    print_info "$(t '.nginx.prebuilt.install_ok')"
 }
 
 function reload_nginx_after_binary_update() {
@@ -1050,13 +1060,49 @@ function source_update() {
 # 返回值: 无 (执行卸载操作)
 # =============================================================================
 function purge_nginx() {
+    local unit=/etc/systemd/system/nginx.service
+    local wants=/etc/systemd/system/multi-user.target.wants/nginx.service
+    local load_state active_state saved_unit=''
     print_info "$(t '.nginx.purge.start_purge')"
-    systemctl stop nginx || return 1
-    systemctl disable nginx || return 1
+    if [[ -f "${unit}" ]]; then
+        systemctl stop nginx || return 1
+        systemctl disable nginx || return 1
+        saved_unit="$(mktemp "${unit%/*}/.nginx-unit.XXXXXX")" || return 1
+        if ! mv -fT -- "${unit}" "${saved_unit}"; then
+            rm -f -- "${saved_unit}"
+            return 1
+        fi
+    else
+        # Deleting a unit file does not unload a running master. Do not treat
+        # a failed systemd query as proof that it has stopped.
+        load_state="$(systemctl show -p LoadState --value nginx.service)" || return 1
+        active_state="$(systemctl show -p ActiveState --value nginx.service)" || return 1
+        [[ "${load_state}" == not-found || "${load_state}" == loaded ]] || return 1
+        case "${active_state}" in
+        inactive | failed) ;;
+        active | reloading | activating | deactivating)
+            systemctl stop nginx || return 1
+            active_state="$(systemctl show -p ActiveState --value nginx.service)" || return 1
+            [[ "${active_state}" == inactive ]] || return 1
+            ;;
+        *) return 1 ;;
+        esac
+    fi
+    # Keep the complete installation available for retry if systemd fails.
+    if ! systemctl daemon-reload; then
+        [[ -z "${saved_unit}" ]] || mv -fT -- "${saved_unit}" "${unit}"
+        return 1
+    fi
+    [[ -z "${saved_unit}" ]] || rm -f -- "${saved_unit}" || return 1
+    # systemctl disable fails when the unit is gone. Remove only the
+    # dangling enable link pointing to this exact managed unit.
+    if [[ -L "${wants}" && ! -L "${wants%/*}" &&
+        "$(readlink -f -- "${wants}")" == "${unit}" ]]; then
+        rm -f -- "${wants}" || return 1
+    fi
     rm -rf -- "${NGINX_PATH}" || return 1
-    rm -f -- /usr/sbin/nginx /etc/systemd/system/nginx.service /etc/tmpfiles.d/xray-nginx-shm.conf || return 1
+    rm -f -- /usr/sbin/nginx /etc/tmpfiles.d/xray-nginx-shm.conf || return 1
     # /var/log/nginx 可能还包含其他实例的日志，保留它。
-    systemctl daemon-reload || return 1
     print_info "$(t '.nginx.purge.purged')"
 }
 
@@ -1085,16 +1131,18 @@ function migrate_nginx_runtime_config() {
 # =============================================================================
 function systemctl_config_nginx() {
     print_info "$(t '.nginx.service.configure')"
+    mark_nginx_service_pending || return 1
     migrate_nginx_runtime_config || return 1
 
-    local migrate_existing_unit=0
-    local xray_group_changed=0
+    # Persist required restarts before writing the unit or group membership.
+    # Otherwise a failure after the write hides the change on the next retry.
+    local service state
     if [[ -f /etc/systemd/system/nginx.service ]]; then
         if grep -Eq 'rm[[:space:]]+-rf[[:space:]]+/dev/shm/nginx(/|[[:space:]]|$)|ExecStopPost=.*dev/shm/nginx' /etc/systemd/system/nginx.service ||
             ! grep -Eq '^UMask=0007[[:space:]]*$' /etc/systemd/system/nginx.service ||
             ! grep -Fq -- '-m 2770 /dev/shm/nginx' /etc/systemd/system/nginx.service ||
             ! grep -Fq 'xray-nginx' /etc/systemd/system/nginx.service; then
-            migrate_existing_unit=1
+            mkdir -p -- "${NGINX_PENDING_DIR}/"{nginx,xray} || return 1
         fi
     fi
 
@@ -1110,7 +1158,7 @@ function systemctl_config_nginx() {
     usermod -aG xray-nginx nginx || return 1
     if id -u xray >/dev/null 2>&1; then
         if ! id -nG xray | tr ' ' '\n' | grep -Fxq xray-nginx; then
-            xray_group_changed=1
+            mkdir -p -- "${NGINX_PENDING_DIR}/xray" || return 1
         fi
         usermod -aG xray-nginx xray || return 1
     fi
@@ -1161,22 +1209,22 @@ EOF
 
     # 旧 unit 的 UMask 只有完整重启 master 才会生效；同时让 Xray 获取新增的
     # supplementary group，并恢复此前因目录/权限问题进入 failed 的服务。
-    if [[ "${migrate_existing_unit}" -eq 1 ]]; then
-        if systemctl is-active --quiet nginx; then
-            systemctl restart nginx || return 1
-        elif systemctl is-failed --quiet nginx; then
-            systemctl reset-failed nginx || return 1
-            systemctl start nginx || return 1
-        fi
-    fi
-    if [[ "${migrate_existing_unit}" -eq 1 || "${xray_group_changed}" -eq 1 ]]; then
-        if systemctl is-active --quiet xray; then
-            systemctl restart xray || return 1
-        elif systemctl is-failed --quiet xray; then
-            systemctl reset-failed xray || return 1
-            systemctl start xray || return 1
-        fi
-    fi
+    for service in nginx xray; do
+        [[ -d "${NGINX_PENDING_DIR}/${service}" && ! -L "${NGINX_PENDING_DIR}/${service}" ]] || continue
+        # Do not reactivate a service stopped by the administrator between retries.
+        state="$(systemctl show -p ActiveState --value "${service}.service")" || return 1
+        case "${state}" in
+        active | reloading) systemctl restart "${service}" || return 1 ;;
+        failed)
+            systemctl reset-failed "${service}" || return 1
+            systemctl start "${service}" || return 1
+            ;;
+        inactive) ;;
+        *) return 1 ;;
+        esac
+        rmdir -- "${NGINX_PENDING_DIR}/${service}" || return 1
+    done
+    rmdir -- "${NGINX_PENDING_DIR}" || return 1
     print_info "$(t '.nginx.service.complete')"
 }
 
@@ -1258,6 +1306,13 @@ function main() {
         shift # 移动到下一个参数
     done
 
+    # Direct invocations (including legacy cron jobs) share handler.sh's lock.
+    # Nested calls reuse the verified descriptor until this process exits.
+    if [[ -n "${action}" ]]; then
+        [[ -d "${SCRIPT_CONFIG_DIR}" ]] || mkdir -m 700 -- "${SCRIPT_CONFIG_DIR}" || return 1
+        runtime_guard_acquire_lock || return 1
+    fi
+
     # 根据解析出的 action 执行相应的操作。
     # 系统版本检查只挡编译/安装：--help、--purge、--service-config 在不被支持的
     # 系统上仍应可用，否则用户连卸载旧 Nginx 都做不到。
@@ -1267,7 +1322,16 @@ function main() {
     service-config)
         require_managed_nginx owned && nginx_candidate_version /usr/sbin/nginx >/dev/null || return 1
         ;;
-    update) require_managed_nginx || return 1 ;;
+    update)
+        # Repair a previous partial update before the build cache or a network
+        # failure can short-circuit this run. The first install may lack a unit.
+        if [[ -d "${NGINX_PENDING_DIR}" && ! -L "${NGINX_PENDING_DIR}" ]]; then
+            require_managed_nginx owned && nginx_candidate_version /usr/sbin/nginx >/dev/null &&
+                [[ -f "${NGINX_PATH}/conf/nginx.conf" ]] || return 1
+            systemctl_config_nginx || return 1
+        fi
+        require_managed_nginx || return 1
+        ;;
     esac
     case "${action}" in
     install)
@@ -1278,28 +1342,31 @@ function main() {
             compile_dependencies || return 1
             source_install || return 1
         fi
-        systemctl_config_nginx || return 1
         ;;
     update)
         check_os || return 1
         local method
         method="$(nginx_build_method)" || return 1
         if [[ "${IS_PREBUILT}" =~ ^[Yy]$ || "${method}" == prebuilt ]]; then
+            IS_PREBUILT=Y
             prebuilt_install || return $?
         else
             source_update || return 1
         fi
-        if [[ "${NGINX_CHANGED}" == 1 ]]; then
-            systemctl_config_nginx || return 1
-        fi
         ;;
     service-config)
-        systemctl_config_nginx # 重新生成 systemd 服务和共享目录配置
+        systemctl_config_nginx || return 1
         ;;
     purge)
-        purge_nginx # 卸载
+        purge_nginx || return 1
         ;;
     esac
+    if [[ "${action}" == install || ( "${action}" == update && -d "${NGINX_PENDING_DIR}" ) ]]; then
+        systemctl_config_nginx || return 1
+        if [[ "${IS_PREBUILT}" == Y && "${NGINX_CHANGED}" == 1 ]]; then
+            print_info "$(t '.nginx.prebuilt.install_ok')"
+        fi
+    fi
 }
 
 # --- 脚本执行入口 ---
