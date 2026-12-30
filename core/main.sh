@@ -153,10 +153,10 @@ function restore_protocol_snapshot() {
     local target="$2"
     local restore_file
 
-    [[ -f "${snapshot}" ]] || return 0
+    [[ -f "${snapshot}" && ! -L "${snapshot}" && ! -L "${target}" ]] || return 1
     restore_file="$(mktemp "${target}.restore.XXXXXX")" || return 1
     if ! cp -p -- "${snapshot}" "${restore_file}" ||
-        ! mv -f -- "${restore_file}" "${target}"; then
+        ! mv -fT -- "${restore_file}" "${target}"; then
         rm -f -- "${restore_file}"
         return 1
     fi
@@ -539,6 +539,20 @@ function restore_managed_hy2_ip_cron() {
     return "${restore_status}"
 }
 
+function snapshot_protocol_service() {
+    local service="$1" active=0 enabled=0
+    if systemctl -q is-active "${service}"; then
+        active=1
+    else
+        case $? in
+        3|4) ;; # inactive or absent
+        *) log_error "$(t '.main.service_query_fail') ${service}" >&2; return 1 ;;
+        esac
+    fi
+    systemctl -q is-enabled "${service}" && enabled=1
+    printf '%s %s\n' "${active}" "${enabled}"
+}
+
 function rollback_protocol_install() {
     local script_snapshot="$1"
     local runtime_snapshot="${2:-}"
@@ -547,6 +561,7 @@ function rollback_protocol_install() {
     local nginx_artifact_journal="${5:-}"
     local transition="${6:-}"
     local retained_active="${7:-}" retained_enabled="${8:-}"
+    local xray_active="${9:-}" xray_enabled="${10:-}"
     local rollback_status=0
     local nginx_artifacts_restored=1
     local first_install_runtime_retained=0
@@ -560,8 +575,8 @@ function rollback_protocol_install() {
     # Reconcile that candidate ledger before restoring the old JSON; otherwise a
     # failed install leaves its new ports open with no remaining ownership record.
     if previous_config="$(jq -e 'select(type == "object")' "${script_snapshot}")" &&
-        attempted_config="$(jq -e 'select(type == "object")' "${SCRIPT_CONFIG_PATH}")"; then
-        new_firewall_rules="$(firewall_ledger_delta "${previous_config}" "${attempted_config}")"
+        attempted_config="$(jq -e 'select(type == "object")' "${SCRIPT_CONFIG_PATH}")" &&
+        new_firewall_rules="$(firewall_ledger_delta "${previous_config}" "${attempted_config}")"; then
         while IFS= read -r firewall_rule; do
             [[ -n "${firewall_rule}" ]] || continue
             if ! firewall_rule_remove "${firewall_rule}"; then
@@ -609,7 +624,9 @@ function rollback_protocol_install() {
         rollback_status=1
     fi
     if [[ -n "${runtime_snapshot}" ]]; then
-        if ! exec_handler '--recover-runtime' "${transition}" >/dev/null; then
+        if [[ "${script_snapshot_restored}${runtime_snapshot_restored}${nginx_artifacts_restored}" != 111 ]] ||
+            ! exec_handler '--recover-runtime' "${transition}" "${xray_active}" "${xray_enabled}" \
+                "${retained_active}" "${retained_enabled}" >/dev/null; then
             rollback_status=1
             script_snapshot_restored=0
             runtime_snapshot_restored=0
@@ -681,8 +698,25 @@ function install_protocol() (
     local nginx_artifact_journal=''
     local install_lock_fd=''
     local rollback_transition='' previous_stack='' old_tag old_backend
-    local retained_active='' retained_enabled=''
+    local retained_active='' retained_enabled='' xray_active='' xray_enabled='' state
     local collecting_config=0
+    local digest_file='' digest_reader _XRAY_INSTALL_DIGEST_FD
+    local expected_runtime=absent expected_script
+
+    function protocol_files_match_install() {
+        local runtime script
+        while read -r runtime script <&"${digest_reader}"; do
+            [[ "${runtime}" == '-' ]] || expected_runtime="${runtime}"
+            expected_script="${script}"
+        done
+        runtime="$(runtime_guard_file_digest "${XRAY_RUNTIME_CONFIG_PATH}")" &&
+            script="$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")" &&
+            [[ "${runtime}" == "${expected_runtime}" && "${script}" == "${expected_script}" ]]
+    }
+
+    function run_protocol_step() {
+        protocol_files_match_install && exec_handler "$@" && protocol_files_match_install
+    }
 
     function rollback_current_protocol_install() {
         txn_begin_rollback || return 0
@@ -690,14 +724,24 @@ function install_protocol() (
             "${script_snapshot}" "${runtime_snapshot}" \
             "${cron_snapshot}" "${cron_snapshot_state}" \
             "${nginx_artifact_journal}" "${rollback_transition}" \
-            "${retained_active}" "${retained_enabled}"
+            "${retained_active}" "${retained_enabled}" "${xray_active}" "${xray_enabled}"
     }
 
     function finish_protocol_install_transaction() {
         local status="$1"
 
         txn_finish_enter
+        [[ -z "${digest_file}" ]] || rm -f -- "${digest_file}"
         if ! txn_is_committed; then
+            if txn_is_mutation_started && ! protocol_files_match_install; then
+                # Never overwrite a manual edit, or remove a newly created
+                # runtime we cannot attribute to this transaction.
+                log_error "$(t '.main.install_config_changed')" >&2
+                printf '%s\n' "${script_snapshot}" "${runtime_snapshot}" "${nginx_artifact_journal}" "${cron_snapshot}" |
+                    sed '/^$/d' >&2
+                exit 1
+            fi
+            unset _XRAY_INSTALL_DIGEST_FD
             # Input validation and risk refusal can fail before the first
             # write. Do not stop/restart an untouched live service in that case.
             if txn_is_mutation_started && { [[ "${collecting_config}" == 0 ]] ||
@@ -764,6 +808,8 @@ function install_protocol() (
         return 1
     fi
 
+    [[ -f "${SCRIPT_CONFIG_PATH}" && ! -L "${SCRIPT_CONFIG_PATH}" &&
+        ! -L "${XRAY_RUNTIME_CONFIG_PATH}" && ( ! -e "${XRAY_RUNTIME_CONFIG_PATH}" || -f "${XRAY_RUNTIME_CONFIG_PATH}" ) ]] || return 1
     script_snapshot="$(mktemp "${SCRIPT_CONFIG_PATH}.install.XXXXXX")" || return 1
     if ! cp -p -- "${SCRIPT_CONFIG_PATH}" "${script_snapshot}"; then
         rm -f -- "${script_snapshot}"
@@ -817,15 +863,29 @@ function install_protocol() (
     old_tag="$(protocol_tag_with_retained_nginx "$(cat -- "${script_snapshot}")")" || return 1
     old_backend="$(jq -r '.xray.cdnBackend // ""' "${script_snapshot}")" || return 1
     protocol_uses_nginx "${old_tag}" "${old_backend}" && previous_stack=from-nginx
-    if [[ "${previous_stack}" == from-nginx && -z "${runtime_snapshot}" ]] && nginx_layout_matches owned; then
-        retained_active=0
-        retained_enabled=0
-        systemctl -q is-active nginx && retained_active=1
-        systemctl -q is-enabled nginx && retained_enabled=1
+    if [[ -n "${runtime_snapshot}" ]]; then
+        state="$(snapshot_protocol_service xray)" || return 1
+        read -r xray_active xray_enabled <<<"${state}"
     fi
+    if [[ "${previous_stack}" == from-nginx ]] && nginx_layout_matches owned; then
+        state="$(snapshot_protocol_service nginx)" || return 1
+        read -r retained_active retained_enabled <<<"${state}"
+    fi
+    expected_script="$(runtime_guard_file_digest "${script_snapshot}")" || return 1
+    if [[ -n "${runtime_snapshot}" ]]; then
+        expected_runtime="$(runtime_guard_file_digest "${runtime_snapshot}")" || return 1
+    fi
+    # Separate file offsets let the parent consume only new records. Unlink
+    # before launching any child so no path can be replaced during the install.
+    digest_file="$(mktemp "${SCRIPT_CONFIG_PATH}.digests.XXXXXX")" || return 1
+    exec {digest_reader}<"${digest_file}" || return 1
+    exec {_XRAY_INSTALL_DIGEST_FD}>>"${digest_file}" || return 1
+    rm -f -- "${digest_file}" || return 1
+    digest_file=''
+    export _XRAY_INSTALL_DIGEST_FD
     collecting_config=1
     txn_mark_mutation
-    if ! exec_handler '--script-config' "${config_tag}"; then
+    if ! run_protocol_step '--script-config' "${config_tag}"; then
         return 1
     fi
     collecting_config=0
@@ -837,39 +897,40 @@ function install_protocol() (
         return 1
     fi
 
-    if ! exec_handler '--install'; then
+    if ! run_protocol_step '--install'; then
         return 1
     fi
     if [[ "${config_tag,,}" == 'cdn' ]]; then
-        if ! exec_handler '--cdn-backend' "${cdn_backend}"; then
+        if ! run_protocol_step '--cdn-backend' "${cdn_backend}"; then
             return 1
         fi
     fi
 
     if protocol_uses_nginx "${config_tag}" "${cdn_backend}"; then
-        if ! exec_handler '--nginx-install'; then
+        if ! run_protocol_step '--nginx-install'; then
             return 1
         fi
         rollback_transition=from-nginx
         stage_nginx_site_transition "${script_snapshot}" "${SCRIPT_CONFIG_PATH}" || return 1
     fi
 
-    if ! exec_handler '--xray-config' "${web}"; then
+    if ! run_protocol_step '--xray-config' "${web}"; then
         return 1
     fi
-    if ! exec_handler '--restart' "${previous_stack}"; then
+    if ! run_protocol_step '--restart' "${previous_stack}"; then
         return 1
     fi
     if [[ "${previous_stack}" == from-nginx && -z "${rollback_transition}" ]] && nginx_layout_matches owned; then
         stage_nginx_site_transition "${script_snapshot}" "${SCRIPT_CONFIG_PATH}" || return 1
     fi
-    if ! exec_handler '--restore-certificate-hooks'; then
+    if ! run_protocol_step '--restore-certificate-hooks'; then
         return 1
     fi
 
     # The new runtime is healthy: from here on, cleanup/share failures are
     # post-commit warnings and must never roll back a working installation.
     txn_commit
+    unset _XRAY_INSTALL_DIGEST_FD
     if [[ "${previous_stack}" == from-nginx && -z "${rollback_transition}" ]] && nginx_layout_matches owned; then
         exec_handler '--retire-web-stack' || log_warn "$(t '.handler.cdn_direct.cleanup_incomplete')" >&2
     fi

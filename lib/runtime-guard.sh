@@ -64,7 +64,7 @@ function runtime_guard_file_digest() {
         printf '%s' 'absent'
         return 0
     fi
-    [[ -f "${path}" && -r "${path}" ]] || return 1
+    [[ -f "${path}" && -r "${path}" && ! -L "${path}" ]] || return 1
     digest="$(sha256sum <"${path}")" || return 1
     digest="${digest%% *}"
     [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -149,8 +149,26 @@ function runtime_guard_assert_current() {
 # Use only after this process intentionally wrote the script state. This never
 # refreshes/adopts the runtime digest, so manual runtime edits still abort.
 function runtime_guard_refresh_script_digest() {
-    [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]] || return 0
-    _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST="$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")"
+    [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 || -n "${_XRAY_INSTALL_DIGEST_FD:-}" ]] || return 0
+    if [[ $# -gt 0 ]]; then
+        # A writer knows its exact output. Do not silently adopt an external
+        # edit between the rename and the following digest check.
+        local digest
+        digest="$(printf '%s\n' "$1" | sha256sum)" || return 1
+        _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST="${digest%% *}"
+        runtime_guard_assert_current || return 1
+        # The outer install runs each handler in a new shell. Report only the
+        # hashes of known writes through its private descriptor, even if the
+        # handler later fails opening a port or applying a service change.
+        if [[ -n "${_XRAY_INSTALL_DIGEST_FD:-}" ]]; then
+            [[ "${_XRAY_INSTALL_DIGEST_FD}" =~ ^[0-9]+$ && "${_XRAY_INSTALL_DIGEST_FD}" -ge 3 ]] || return 1
+            # A script-only write must never advance the expected runtime.
+            printf '%s %s\n' "${2:--}" \
+                "${_XRAY_RUNTIME_GUARD_SCRIPT_DIGEST}" >&"${_XRAY_INSTALL_DIGEST_FD}" || return 1
+        fi
+    else
+        _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST="$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")"
+    fi
 }
 
 function runtime_guard_record_candidate() {
@@ -166,10 +184,8 @@ function runtime_guard_after_commit() {
     local runtime_content="$1" script_content="$2" digest
     digest="$(printf '%s\n' "${runtime_content}" | sha256sum)" || return 1
     _XRAY_RUNTIME_GUARD_RUNTIME_DIGEST="${digest%% *}"
-    digest="$(printf '%s\n' "${script_content}" | sha256sum)" || return 1
-    _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST="${digest%% *}"
     _XRAY_RUNTIME_GUARD_ARMED=1
-    runtime_guard_assert_current
+    runtime_guard_refresh_script_digest "${script_content}" "${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}"
 }
 
 function runtime_guard_disarm() {
@@ -187,6 +203,10 @@ function runtime_guard_acquire_lock() {
     }
     local lock_file="${SCRIPT_CONFIG_PATH}.operation.lock"
     local inherited_fd="${_XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD:-}"
+    local -a options=(-n)
+    # An independent acme.sh job may finish downloading a certificate while
+    # another operation holds the lock. Give the deployment a bounded wait.
+    [[ "${1:-}" != callback ]] || options=(-w 60)
     if [[ "${inherited_fd}" =~ ^[0-9]+$ ]] && ((inherited_fd >= 3)) &&
         [[ -e "/proc/$$/fd/${inherited_fd}" && "/proc/$$/fd/${inherited_fd}" -ef "${lock_file}" ]] &&
         flock -n "${inherited_fd}" 2>/dev/null; then
@@ -200,7 +220,7 @@ function runtime_guard_acquire_lock() {
     local status=$?
     umask "${previous_umask}"
     [[ "${status}" -eq 0 ]] || return 1
-    if ! flock -n "${_XRAY_RUNTIME_GUARD_LOCK_FD}"; then
+    if ! flock "${options[@]}" "${_XRAY_RUNTIME_GUARD_LOCK_FD}"; then
         exec {_XRAY_RUNTIME_GUARD_LOCK_FD}>&-
         unset _XRAY_RUNTIME_GUARD_LOCK_FD
         runtime_guard_error 'another script operation is in progress / 另一个脚本操作正在进行'

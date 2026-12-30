@@ -82,7 +82,9 @@
    4. WARP proxy mode only supports TCP; UDP traffic (QUIC, games, etc.) is not guaranteed to work.
    5. WARP reserves `127.0.0.1:40001/tcp`. Choose a different TCP inbound port. Blocking takes precedence over overlapping WARP routes regardless of relay mode. WARP and routing changes preserve Xray's running and boot states.
    6. If initial registration times out, the container may still be registering while routing stays off. Check `docker logs --tail 100 xray-script-warp`, then enable WARP again once ready. To cancel or retry an incomplete stop, confirm routing is off and run `bash service/docker.sh --disable-warp` in the installation directory.
+   7. Uninstalling Xray clears custom routing rules and attempts to remove WARP. If Docker is unavailable or container removal or device deregistration fails, credentials are kept for retry. Once Docker is available, run `bash service/docker.sh --purge-warp` in the installation directory. If the local image is missing, run `bash service/docker.sh --build-warp` first. To retry only pending deregistrations, run `bash service/docker.sh --retry-warp-retirements`.
 9. Version v2026.07.28 fixes Nginx CDN path drift, VLESS enc prompts on pure-HY2 multi-node setups, config generation after HY2 certificate failure, ACME email validation, current X25519 output parsing, continuation after service failures, and accidental script self-update downgrades.
+10. Version v2026.12.30 validates and migrates managed WARP and relay outbounds during Xray upgrades. Failed protocol installations restore previous service states and preserve recovery copies if someone edits the configuration. This update also fixes Nginx certificate validation, WARP deregistration retries and firewall cleanup.
 
 ## Encrypted mKCP and XDNS
 
@@ -250,7 +252,7 @@ The two newest marked successful backups are retained under `/usr/local/nginx/ba
 
 **Nginx:** `/usr/local/nginx`
 
-**Cloudreve:** `$HOME/.xray-script/cloudreve`
+**Cloudreve:** `$HOME/.xray-script/docker/cloudreve`
 
 **Cloudflare-warp:** `$HOME/.xray-script/docker/cloudflare-warp` (contains WARP device registration credentials; treat as sensitive data when backing up or cleaning up)
 

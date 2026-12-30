@@ -58,6 +58,7 @@ source "${PROJECT_ROOT}/lib/cert.sh"
 # service/nginx.sh 共用，见 lib/transaction.sh。
 source "${PROJECT_ROOT}/lib/transaction.sh"
 source "${PROJECT_ROOT}/lib/nginx.sh"
+source "${PROJECT_ROOT}/lib/runtime-guard.sh" || exit 1
 
 # 定义 Nginx 配置、ACME 验证、 SSL 证书的路径
 readonly NGINX_CONFIG_PATH="${NGINX_CONFIG_PATH_OVERRIDE:-/usr/local/nginx/conf}" # Nginx 配置目录
@@ -871,6 +872,9 @@ function main() {
     load_i18n
 
     if [[ "${1:-}" == --reload-managed-nginx ]]; then
+        if [[ -f "${SCRIPT_CONFIG_PATH}" ]]; then
+            runtime_guard_acquire_lock callback || return 1
+        fi
         ssl_require_managed_nginx || return 1
         if "${SSL_SYSTEMCTL_COMMAND}" is-active --quiet nginx; then
             "${SSL_NGINX_COMMAND}" -t -c "${NGINX_CONFIG_PATH}/nginx.conf" &&
@@ -930,6 +934,14 @@ function main() {
         ;;
     esac
 
+    case "${ACTION}" in
+    issue|renew|stop-renew|purge)
+        if [[ -f "${SCRIPT_CONFIG_PATH}" ]]; then
+            runtime_guard_acquire_lock || return 1
+            export _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="${_XRAY_RUNTIME_GUARD_LOCK_FD:-${_XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD:-}}"
+        fi
+        ;;
+    esac
     # 根据 ACTION 变量的值调用相应的函数
     case "${ACTION}" in
     install) install_acme_sh ;;            # 安装 acme.sh

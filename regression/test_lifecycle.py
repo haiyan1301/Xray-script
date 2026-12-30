@@ -36,6 +36,175 @@ class LifecycleTests(unittest.TestCase):
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
+    def test_geodata_cron_and_uninstall_only_recognize_exact_owned_jobs(self):
+        self.shell(r"""
+export XRAY_DIR_OVERRIDE="$HOME/assets" GEOIP_URL_OVERRIDE=ip GEOSITE_URL_OVERRIDE=site
+curl() {
+    [[ "$SCRIPT_CONFIG_PATH" == "$HOME/.xray-script/config.json" ]] || return 1
+    while [[ $# -gt 0 && "$1" != -o ]]; do shift; done
+    echo "$3" > "$2"
+    if [[ -e "$HOME/edit" ]]; then echo manual >> "$HOME/cron"; fi
+}
+export -f curl systemctl
+crontab() { case "$1" in -l) cat "$HOME/cron";; -) cat > "$HOME/cron";; *) return 2;; esac; }
+printf '%s\n' "# $GEODATA_PATH" "0 2 * * * cp $GEODATA_PATH /backup" \
+    "30 6 * * * bash $GEODATA_PATH --local" > "$HOME/other"
+cp "$HOME/other" "$HOME/cron"
+jq '.xray.version="v26.12.22"' config.json > "$SCRIPT_CONFIG_PATH"
+main --geodata-cron 2>"$HOME/log"
+if grep -q 'readonly variable' "$HOME/log"; then exit 1; fi
+[[ "$(cat "$HOME/assets/geoip.dat")" == ip && "$(cat "$HOME/assets/geosite.dat")" == site ]]
+grep -Fxq "30 6 * * * bash $GEODATA_PATH >/dev/null 2>&1" "$HOME/cron"
+if bash "$GEODATA_PATH"; then exit 2; fi
+main --geodata-cron
+cmp "$HOME/other" "$HOME/cron"
+echo "30 6 * * * $GEODATA_PATH >/dev/null 2>&1" >> "$HOME/cron"
+cleanup_xray_managed_crons
+cmp "$HOME/other" "$HOME/cron"
+touch "$HOME/edit"
+if main --geodata-cron; then exit 3; fi
+grep -qx manual "$HOME/cron"
+""")
+
+    def test_web_and_manual_renewal_leave_stopped_services_stopped(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="CDN" | .xray.cdnBackend="nginx" |
+    .nginx.cdn="site.example.org" | .xray.path="/api/"' config.json)"
+cp config/nginx/conf/sites-available/cdn.example.com.conf "$NGINX_CONFIG_DIR/sites-available/site.example.org.conf"
+require_managed_nginx() { :; }
+validate_nginx_effective_config() { touch "$HOME/validated"; }
+handler_cloudreve_v3() { :; }
+handler_cloudreve_v4() { :; }
+list_active_acme_certificate_consumers() { :; }
+exec_ssl() { [[ "$1" == --renew ]]; }
+systemctl() {
+    case "$*" in
+        '-q is-active '*|'-q is-enabled '*) return 3 ;;
+        *) echo "$*" >> "$HOME/unexpected"; return 1 ;;
+    esac
+}
+handler_web normal
+handler_renew_ssl
+[[ -e "$HOME/validated" && ! -e "$HOME/unexpected" ]]
+SCRIPT_CONFIG="$(jq '.xray.cdnBackend="xray"' <<<"$SCRIPT_CONFIG")"
+handler_cdn_direct_cert() { [[ "$1" == renew ]]; }
+handler_renew_ssl
+[[ ! -e "$HOME/unexpected" ]]
+""")
+
+    def test_only_stock_http01_redirects_migrate_and_failed_reload_rolls_back(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="CDN" | .xray.cdnBackend="nginx" |
+    .nginx.cdn="up.example.org" | .nginx.cdnDown="down.example.org"' config.json)"
+require_managed_nginx() { :; }
+validate_nginx_effective_config() { [[ "$fail" != validate ]]; }
+systemctl() {
+    case "$*" in
+        '-q is-active nginx') [[ "$active" == yes ]] ;;
+        '-q reload nginx') echo reload >> "$HOME/events"; [[ "$fail" != reload ]] ;;
+        *) return 1 ;;
+    esac
+}
+redirect="$NGINX_CONFIG_DIR/conf.d/redirect.conf"
+cat > "$HOME/prior" <<'OLD'
+# HTTP redirect
+server {
+    listen      80 reuseport;
+    listen      [::]:80 reuseport;
+    server_name up.example.org down.example.org;
+    include     nginxconfig.io/zerossl.conf;
+    include     nginxconfig.io/limit.conf;
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+OLD
+strip_nginx_ipv6_listen_if_unsupported "$HOME/prior"
+cp "$HOME/prior" "$redirect"
+active=yes
+for fail in validate reload; do
+    if migrate_nginx_http01_redirect; then exit 1; fi
+    cmp "$HOME/prior" "$redirect"
+done
+fail=none
+migrate_nginx_http01_redirect
+render_nginx_redirect_config "$HOME/expected"
+cmp "$HOME/expected" "$redirect"
+migrate_nginx_http01_redirect
+active=no
+cp "$HOME/prior" "$redirect"
+migrate_nginx_http01_redirect
+cmp "$HOME/expected" "$redirect"
+echo '# administrator setting' >> "$HOME/prior"
+cp "$HOME/prior" "$redirect"
+migrate_nginx_http01_redirect
+cmp "$HOME/prior" "$redirect"
+[[ "$(wc -l < "$HOME/events")" == 2 ]]
+""")
+
+    def test_manual_renewal_can_invoke_nested_deployment_under_the_same_lock(self):
+        self.shell(r"""
+mkdir -p "$HOME/.acme.sh" "$HOME/pair"
+openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 2 \
+    -subj /CN=api.example.org -addext 'subjectAltName=DNS:api.example.org' \
+    -keyout "$HOME/pair/privkey.pem" -out "$HOME/pair/fullchain.pem"
+cat > "$ACME_PATH" <<'ACME'
+#!/bin/sh
+case "$1" in
+    --list) printf 'Main_Domain KeyLength SAN_Domains\napi.example.org ec-256 no\n' ;;
+    --cron)
+        if flock -n "$HOME/.xray-script/config.json.operation.lock" true; then exit 2; fi
+        timeout 5 bash core/handler.sh --deploy-acme-certificate api.example.org "$HOME/pair" || exit 3
+        touch "$HOME/deployed" ;;
+    *) exit 4 ;;
+esac
+ACME
+chmod 700 "$ACME_PATH"
+exec_ssl() { bash service/ssl.sh "$@"; }
+main --renew-certificate
+[[ -f "$HOME/deployed" ]]
+if bash service/ssl.sh --renew; then exit 1; fi
+""")
+
+    def test_nginx_failed_enable_restores_service_without_site_edits(self):
+        self.shell(r"""
+require_managed_nginx() { :; }
+handler_sync_nginx_xhttp_path() { NGINX_CONFIG_CHANGED=0; }
+validate_nginx_effective_config() { :; }
+systemctl() {
+    case "$*" in
+        "-q is-active nginx") [[ -f "$HOME/started" ]] ;;
+        "-q start nginx") touch "$HOME/started" ;;
+        "-q enable nginx") touch "$HOME/attempt"; return 1 ;;
+        "-q stop nginx") rm "$HOME/started" ;;
+        *) return 1 ;;
+    esac
+}
+if handler_nginx_start; then exit 1; fi
+[[ -f "$HOME/attempt" && ! -f "$HOME/started" ]]
+""")
+
+    def test_purge_protects_custom_xray_input_inside_the_nginx_tree(self):
+        self.shell(r"""
+mkdir -p "$NGINX_CONFIG_DIR/certs/old"
+touch "$NGINX_CONFIG_DIR/certs/old/privkey.pem"
+ln -s "$NGINX_CONFIG_DIR/certs/old/privkey.pem" "$HOME/key"
+SCRIPT_CONFIG="$(jq --arg path "$HOME/key" '.xray.tag="CDN" |
+    .xray.cdnBackend="xray" | .xray.cdnCertSource="2" | .xray.cdnCertPrivkey=$path' config.json)"
+exec_nginx() { touch "$HOME/purge"; }
+if handler_nginx_purge; then exit 1; fi
+[[ ! -e "$HOME/purge" && -f "$HOME/key" ]]
+SCRIPT_CONFIG="$(jq --arg path "$HOME/key" '.xray.tag="hy2" |
+    .xray.hy2CertSource="3" | .xray.hy2CertPrivkey=$path' config.json)"
+if handler_nginx_purge; then exit 1; fi
+[[ ! -e "$HOME/purge" && -f "$HOME/key" ]]
+SCRIPT_CONFIG="$(jq '.xray.hy2CertSource="2" | .nginx.ca="hy2@example.org"' <<<"$SCRIPT_CONFIG")"
+handler_nginx_purge
+[[ -e "$HOME/purge" ]]
+jq -e '.nginx.ca=="hy2@example.org"' "$SCRIPT_CONFIG_PATH"
+""")
+
     def test_alternate_certificate_path_cannot_reload_the_host_service(self):
         self.shell(r"""
 printf '#!/bin/sh\ntouch "$HOME/contacted"\nexit 0\n' > "$HOME/service"
@@ -251,6 +420,60 @@ for action in enable disable; do
 done
 """)
 
+    def test_direct_downlink_rollback_restores_existing_key_and_keeps_unrelated_files(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="CDN" | .xray.cdnBackend="xray" | .nginx.cdn="up.example.org"' config.json)"
+write_config "$SCRIPT_CONFIG" "$SCRIPT_CONFIG_PATH"
+host=down.example.org
+acme="$(get_cdn_direct_cert_dir "$host" 1)"
+custom="$(get_cdn_direct_cert_dir "$host" 2)"
+mkdir -p "$custom"
+echo original-cert > "$custom/fullchain.pem"
+echo original-key > "$custom/privkey.pem"
+touch "$custom/extra"
+echo original > "$XRAY_CONFIG_PATH"
+exec_read() { CONFIG_DATA[cdn-down]="$host"; }
+acme_manages_certificate() { return 1; }
+handler_cdn_direct_cert_role() {
+    mkdir -p "$acme"
+    touch "$acme/extra"
+    for folder in "$acme" "$custom"; do
+        echo changed > "$folder/fullchain.pem"
+        echo changed > "$folder/privkey.pem"
+    done
+}
+handler_xray_config() { echo changed > "$XRAY_CONFIG_PATH"; }
+handler_restart() { [[ "$(cat "$XRAY_CONFIG_PATH")" == original ]]; }
+handler_restore_certificate_renewal_hooks() { touch "$HOME/restored"; }
+if handler_change_cdn_down_direct; then exit 1; fi
+[[ "$(cat "$custom/fullchain.pem")" == original-cert && "$(cat "$custom/privkey.pem")" == original-key ]]
+[[ -e "$custom/extra" && -e "$acme/extra" && ! -e "$acme/fullchain.pem" && ! -e "$acme/privkey.pem" ]]
+[[ -e "$HOME/restored" && "$(cat "$XRAY_CONFIG_PATH")" == original ]]
+jq -e '.nginx.cdnDown==""' "$SCRIPT_CONFIG_PATH"
+if compgen -G "$SCRIPT_CONFIG_PATH.cdn-down.*" >/dev/null; then exit 1; fi
+""")
+
+    def test_direct_downlink_concurrent_edit_keeps_protected_recovery_copies(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="CDN" | .xray.cdnBackend="xray" |
+    .nginx.cdn="up.example.org" | .nginx.cdnDown="down.example.org"' config.json)"
+XRAY_CONFIG='{"inbounds":[],"routing":{"rules":[]},"outbounds":[]}'
+runtime_guard_record_candidate
+write_config "$SCRIPT_CONFIG" "$SCRIPT_CONFIG_PATH"
+printf '%s\n' "$XRAY_CONFIG" > "$XRAY_CONFIG_PATH"
+runtime_guard_begin "$SCRIPT_CONFIG"
+exec_read() { CONFIG_DATA[cdn-down]=''; }
+handler_xray_config() { :; }
+handler_restart() { :; }
+handler_restore_certificate_renewal_hooks() { echo external > "$XRAY_CONFIG_PATH"; }
+if handler_change_cdn_down_direct; then exit 1; fi
+[[ "$(cat "$XRAY_CONFIG_PATH")" == external ]]
+saved=("$SCRIPT_CONFIG_PATH".cdn-down.*)
+[[ "${#saved[@]}" == 1 && "$(stat -c %a "$saved")" == 700 ]]
+[[ "$(cat "$saved/runtime.json")" == "$XRAY_CONFIG" ]]
+jq -e '.nginx.cdnDown=="down.example.org"' "$saved/script.json"
+""")
+
     def test_direct_downlink_removal_waits_for_commit_and_preserves_stop(self):
         self.shell(r"""
 jq '.xray.tag="CDN" | .xray.cdnBackend="xray" | .nginx.cdn="up.example.org" |
@@ -287,6 +510,8 @@ download_xray_script_files() {
     chmod 600 "$1/service/nginx.sh" "$1/tool/geodata.sh"
 }
 version="$(jq -r .version config.json)"
+[[ "$SCRIPT_VERSION" == "$version" ]]
+script_version_is_newer "$version" v2026.12.20
 exec {other}>"$SCRIPT_CONFIG_PATH.operation.lock"
 flock -n "$other"
 if update_xray_script_transaction "$version" "$PROJECT_ROOT/install.sh"; then exit 1; fi
@@ -313,8 +538,10 @@ touch "$HOME/cron"
 exec_handler() {
     case "$1" in
     --script-config)
-        jq '.xray.tag="Vision" | del(.nginx.retainedTag)' "$HOME/before" > "$SCRIPT_CONFIG_PATH" ;;
-    --xray-config) echo '{}' > "$XRAY_RUNTIME_CONFIG_PATH" ;;
+        write_config "$(jq '.xray.tag="Vision" | del(.nginx.retainedTag)' "$HOME/before")" "$SCRIPT_CONFIG_PATH" ;;
+    --xray-config)
+        echo '{}' > "$XRAY_RUNTIME_CONFIG_PATH"
+        XRAY_CONFIG_PATH="$XRAY_RUNTIME_CONFIG_PATH" runtime_guard_after_commit '{}' "$(cat "$SCRIPT_CONFIG_PATH")" ;;
     --restart) [[ "$2" == from-nginx ]] && touch "$HOME/started" ;;
     --restore-certificate-hooks) [[ "$fail" == no && -e "$HOME/cron" ]] ;;
     --retire-web-stack) txn_is_committed && rm "$HOME/cron" ;;
@@ -331,4 +558,216 @@ fail=no
 install_protocol Vision
 [[ ! -e "$HOME/cron" && -e "$XRAY_RUNTIME_CONFIG_PATH" ]]
 SH
+""")
+
+    def test_nginx_config_does_not_modify_foreign_sites_or_redirected_directories(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="cdn" | .nginx.cdn="cdn.example.com"' config.json)"
+site="$NGINX_CONFIG_DIR/sites-available/cdn.example.com.conf"
+printf '%s\n' '# local site' '# xray_script' 'server {' '    listen 443 ssl;' '}' > "$site"
+cp "$site" "$HOME/before"
+mkdir "$HOME/foreign"
+rmdir "$NGINX_CONFIG_DIR/conf.d"
+ln -s "$HOME/foreign" "$NGINX_CONFIG_DIR/conf.d"
+if handler_nginx_config; then exit 1; fi
+[[ ! -e "$HOME/foreign/redirect.conf" ]]
+rm "$NGINX_CONFIG_DIR/conf.d"
+handler_nginx_config
+cmp "$HOME/before" "$site"
+[[ -f "$NGINX_CONFIG_DIR/conf.d/redirect.conf" && ! -e "$NGINX_CONFIG_DIR/sites-available/domain.example.com.conf" ]]
+""")
+
+    def test_nginx_purge_only_stops_its_selected_web_backend_after_removal(self):
+        self.shell(r"""
+exec_nginx() { [[ "$1" == --purge && "$fail" == no ]]; }
+handler_cloudreve_v3() { echo "v3 $1" >> "$HOME/stops"; }
+handler_cloudreve_v4() { echo "v4 $1" >> "$HOME/stops"; }
+handler_disable_nginx_cron() { :; }
+for web in v3 v4 normal; do
+    SCRIPT_CONFIG="$(jq --arg web "$web" '.nginx.web=$web' config.json)"
+    fail=yes
+    if handler_nginx_purge; then exit 1; fi
+    [[ ! -e "$HOME/stops" ]]
+    fail=no
+    handler_nginx_purge
+    if [[ "$web" == normal ]]; then
+        [[ ! -e "$HOME/stops" ]]
+    else
+        [[ "$(cat "$HOME/stops")" == "$web stop" ]]
+        rm "$HOME/stops"
+    fi
+done
+""")
+
+    def test_protocol_rollback_captures_each_service_and_rejects_failed_queries(self):
+        self.shell(r"""
+command bash -e <<'SH'
+source core/main.sh
+sync() { :; }
+t() { echo "$1"; }
+nginx_layout_matches() { return 0; }
+systemctl() {
+    case "$*" in
+    '-q is-active xray') return "$query" ;;
+    '-q is-active nginx'|'-q is-enabled xray') return 0 ;;
+    *) return 1 ;;
+    esac
+}
+jq '.xray.tag="SNI" | .nginx.cdn="web.example.org" | .nginx.domain="www.example.org"' config.json > "$SCRIPT_CONFIG_PATH"
+echo '{"old":true}' > "$XRAY_RUNTIME_CONFIG_PATH"
+cp "$SCRIPT_CONFIG_PATH" "$HOME/before"
+exec_handler() {
+    case "$1" in
+    --script-config)
+        touch "$HOME/written"
+        write_config "$(jq '.xray.tag="Vision"' "$HOME/before")" "$SCRIPT_CONFIG_PATH" ;;
+    --xray-config)
+        echo '{}' > "$XRAY_RUNTIME_CONFIG_PATH"
+        XRAY_CONFIG_PATH="$XRAY_RUNTIME_CONFIG_PATH" runtime_guard_after_commit '{}' "$(cat "$SCRIPT_CONFIG_PATH")" ;;
+    --restart) return 1 ;;
+    --recover-runtime) echo "$3 $4 $5 $6" > "$HOME/states" ;;
+    --install|--cleanup-old-sites) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+query=1
+if install_protocol Vision; then exit 1; fi
+[[ ! -e "$HOME/written" && ! -e "$HOME/states" ]]
+query=3
+if install_protocol Vision; then exit 1; fi
+[[ "$(cat "$HOME/states")" == "0 1 1 0" ]]
+cmp "$HOME/before" "$SCRIPT_CONFIG_PATH"
+jq -e '.old' "$XRAY_RUNTIME_CONFIG_PATH"
+SH
+""")
+
+    def test_protocol_rollback_restores_independent_service_states_and_reloads_active_master(self):
+        self.shell(r"""
+current_protocol_uses_nginx() { return 0; }
+handler_restore_configured_web_backend() { :; }
+handler_restore_certificate_renewal_hooks() { echo hooks >> "$HOME/log"; }
+require_managed_nginx() { :; }
+validate_nginx_effective_config() { echo test >> "$HOME/log"; }
+declare -A running boot
+systemctl() {
+    [[ "$1" == reset-failed ]] && return 0
+    local service=$3
+    case "$2" in
+    is-active) [[ "${running[$service]}" == 1 ]] ;;
+    is-enabled) [[ "${boot[$service]}" == 1 ]] ;;
+    stop) running[$service]=0 ;;
+    start|restart) running[$service]=1 ;;
+    enable) boot[$service]=1 ;;
+    disable) boot[$service]=0 ;;
+    reload) echo reload >> "$HOME/log" ;;
+    *) return 1 ;;
+    esac
+}
+for old in '0 0 0 0' '0 1 1 0' '1 0 0 1' '1 1 1 1'; do
+    read -r xa xe na ne <<<"$old"
+    running[xray]=1 boot[xray]=1 running[nginx]=1 boot[nginx]=1
+    : > "$HOME/log"
+    handler_recover_runtime_services '' "$xa" "$xe" "$na" "$ne"
+    [[ "${running[xray]} ${boot[xray]} ${running[nginx]} ${boot[nginx]}" == "$old" ]]
+    if [[ "$na" == 1 ]]; then
+        [[ "$(cat "$HOME/log")" == $'test\nreload\nhooks' ]]
+    else
+        [[ "$(cat "$HOME/log")" == hooks ]]
+    fi
+done
+""")
+
+    def test_install_child_reports_writes_before_failure_and_preserves_concurrent_edits(self):
+        self.shell(r"""
+command bash -e <<'SH'
+source core/main.sh
+sync() { :; }
+systemctl() { return 3; }
+t() { echo "$1"; }
+exec_handler() {
+    case "$1" in
+    --script-config)
+        if [[ "$fail" == input ]]; then
+            echo '{"manual":true}' > "$SCRIPT_CONFIG_PATH"
+            return 1
+        fi
+        command bash -e <<'CHILD'
+source core/handler.sh
+sync() { :; }
+runtime_guard_acquire_lock
+[[ "$_XRAY_RUNTIME_GUARD_LOCK_INHERITED" == 1 ]]
+runtime_guard_begin "$(cat "$SCRIPT_CONFIG_PATH")"
+write_config "$(jq '.xray.tag="Vision"' "$SCRIPT_CONFIG_PATH")" "$SCRIPT_CONFIG_PATH"
+CHILD
+        ;;
+    --xray-config)
+        command bash -e <<'CHILD' || return 1
+source core/handler.sh
+sync() { :; }
+runtime_guard_acquire_lock
+runtime_guard_begin "$(cat "$SCRIPT_CONFIG_PATH")"
+validate_xray_runtime_config() { :; }
+prepare_xray_managed_logs() { :; }
+set_xray_config_permissions() { :; }
+commit_xray_and_script_config '{"candidate":true}' "$(cat "$SCRIPT_CONFIG_PATH")"
+CHILD
+        [[ "$fail" != firewall ]] ;;
+    --restart)
+        case "$fail" in
+        edit) echo '{"manual":true}' > "$XRAY_RUNTIME_CONFIG_PATH"; return 1 ;;
+        hooks) return 0 ;;
+        *) return 1 ;;
+        esac ;;
+    --restore-certificate-hooks) echo '{"manual":true}' > "$SCRIPT_CONFIG_PATH" ;;
+    --stop) touch "$HOME/stopped" ;;
+    --install|--cleanup-old-sites) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+for fail in firewall edit hooks input; do
+    cp config.json "$SCRIPT_CONFIG_PATH"
+    rm -f -- "$HOME/stopped" "$XRAY_RUNTIME_CONFIG_PATH" "$SCRIPT_CONFIG_PATH".install.*
+    if install_protocol Vision; then exit 1; fi
+    if [[ "$fail" == firewall ]]; then
+        cmp "$SCRIPT_CONFIG_PATH" config.json
+        [[ -e "$HOME/stopped" && ! -e "$XRAY_RUNTIME_CONFIG_PATH" ]]
+        continue
+    fi
+    [[ ! -e "$HOME/stopped" ]]
+    cmp "$SCRIPT_CONFIG_PATH".install.* config.json
+    if [[ "$fail" == edit ]]; then
+        jq -e '.manual' "$XRAY_RUNTIME_CONFIG_PATH"
+    else
+        jq -e '.manual' "$SCRIPT_CONFIG_PATH"
+        [[ "$fail" == input ]] || jq -e '.candidate' "$XRAY_RUNTIME_CONFIG_PATH"
+    fi
+done
+SH
+""")
+
+    def test_failed_flush_does_not_publish_web_or_paired_state(self):
+        self.shell(r"""
+SCRIPT_CONFIG="$(jq '.xray.tag="CDN" | .xray.cdnBackend="nginx" | .nginx.web="normal" |
+    .nginx.cdn="site.example.org" | .xray.path="/api/"' config.json)"
+write_config "$SCRIPT_CONFIG" "$SCRIPT_CONFIG_PATH"
+cp "$SCRIPT_CONFIG_PATH" "$HOME/before"
+site="$NGINX_CONFIG_DIR/sites-available/site.example.org.conf"
+cp config/nginx/conf/sites-available/cdn.example.com.conf "$site"
+require_managed_nginx() { :; }
+handler_nginx_restart() { :; }
+handler_cloudreve_v3() { echo "$1" >> "$HOME/v3"; }
+handler_cloudreve_v4() { :; }
+sync() { return 1; }
+if handler_web v3; then exit 1; fi
+cmp "$SCRIPT_CONFIG_PATH" "$HOME/before"
+cmp "$site" config/nginx/conf/sites-available/cdn.example.com.conf
+[[ "$(cat "$HOME/v3")" == $'start\nstop' ]]
+validate_xray_runtime_config() { :; }
+prepare_xray_managed_logs() { :; }
+set_xray_config_permissions() { :; }
+echo '{"old":true}' > "$XRAY_CONFIG_PATH"
+if commit_xray_and_script_config '{}' '{}'; then exit 1; fi
+cmp "$SCRIPT_CONFIG_PATH" "$HOME/before"
+jq -e .old "$XRAY_CONFIG_PATH"
+if compgen -G "$XRAY_CONFIG_PATH.*" || compgen -G "$SCRIPT_CONFIG_PATH.*"; then exit 1; fi
 """)
