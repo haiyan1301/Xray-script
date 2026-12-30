@@ -10,6 +10,7 @@ WARP_READY_FILE="${WARP_STATE_DIR}/ready"
 
 # 可测试性/可调参数：Connected 状态最长等待秒数、监督循环间隔秒数。
 WARP_CONNECT_TIMEOUT="${WARP_CONNECT_TIMEOUT:-90}"
+[[ "${WARP_CONNECT_TIMEOUT}" =~ ^[0-9]{1,6}$ ]] || WARP_CONNECT_TIMEOUT=90
 WARP_MONITOR_INTERVAL="${WARP_MONITOR_INTERVAL:-15}"
 
 # 固定端口：40000 是 WARP 守护进程的本地 socks 代理，40001 暴露给宿主的 Xray。
@@ -109,21 +110,17 @@ function remove_ready() {
     rm -f -- "${WARP_READY_FILE}" 2>/dev/null || true
 }
 
-# status 输出判定：优先匹配显式状态行 "Status update: Connected"（忽略大小写）；
-# 输出格式变化时退回整词匹配，并用整词排除 Disconnected，避免子串误判。
+# 仅匹配完整状态行，避免把 Not connected 或错误说明当成就绪。
 function status_connected() {
     local status_output
     status_output="$(warp_cli status 2>/dev/null)" || return 1
     [[ -n "${status_output}" ]] || return 1
-    if grep -qiE 'Status update:[[:space:]]*Connected' <<<"${status_output}"; then
-        return 0
-    fi
-    grep -qiw 'connected' <<<"${status_output}" && ! grep -qiw 'disconnected' <<<"${status_output}"
+    grep -qiE '^[[:space:]]*(Status( update)?:[[:space:]]*)?Connected[[:space:]]*$' <<<"${status_output}"
 }
 
 # 有界等待隧道进入 Connected（默认 90s），期间守护进程退出立即失败。
 function wait_for_connected() {
-    local deadline=$((SECONDS + WARP_CONNECT_TIMEOUT))
+    local deadline=$((SECONDS + 10#${WARP_CONNECT_TIMEOUT}))
     while :; do
         kill -0 "${warp_svc_pid}" 2>/dev/null ||
             { log_error "Cloudflare WARP daemon exited while waiting for connection (stage=connect-check)"; exit 1; }

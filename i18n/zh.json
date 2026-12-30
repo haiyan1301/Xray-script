@@ -27,6 +27,8 @@
     "not_support": "该功能仅适用于当前已安装的 CDN 或 SNI 模式",
     "rollback_fail": "新配置失败后未能完整恢复旧运行状态，请立即检查 Xray 与 Nginx 服务",
     "install_busy": "已有协议安装或重配任务正在运行",
+    "service_query_fail": "无法读取服务状态，已取消协议安装。",
+    "install_config_changed": "安装期间配置被其他进程修改或已无法核对。为保护现有文件，已停止自动回滚。请核对服务状态和以下恢复副本。",
     "certificate_marker_failed": "未能记录新证书的归属，后续会保留它的续期记录。请手动核对该域名。",
     "old_sites_cleanup_failed": "部分旧站点或证书未能清理，请检查站点目录、证书副本和 acme.sh 续期记录。",
     "old_firewall_cleanup_failed": "未能回收全部旧端口规则，请核对本机防火墙和配置中的归属记录。",
@@ -311,7 +313,9 @@
       "version_detect_fail": "无法读取 Nginx 版本；预编译二进制可能与当前系统不兼容",
       "path_invalid": "XHTTP 路径无效。路径段不能以点开头，也不能命中 Nginx 的 limit.conf 拦截规则。",
       "in_use": "当前协议仍依赖 Nginx。请先切换协议或卸载 Xray。",
+      "cert_in_use": "卸载会删除 Xray 正在使用的证书源文件。请先迁移文件并更新证书路径。",
       "purge_firewall": "Nginx 已卸载，未能回收的入口规则仍保留在防火墙账本中。",
+      "purge_web": "Nginx 已卸载，但未能停止关联的 Cloudreve 服务，请检查 Docker 状态。",
       "domain_invalid": "域名无效或过长（用作文件名时不得超过 ${DOMAIN_FILENAME_MAX_LENGTH} 个字符）：",
       "path_sync_fail": "同步受管 Nginx XHTTP 路径失败：",
       "config_invalid": "Nginx 配置校验失败",
@@ -766,7 +770,7 @@
       },
       "reset": {
         "previous_pending": "检测到未完成的 WARP 重置事务，正在自动恢复",
-        "registration_delete_warn": "无法注销旧 WARP 设备（容器不可执行或命令失败），旧设备可能残留在 Cloudflare",
+        "registration_delete_warn": "没有可用于注销设备的本地 WARP 镜像。请在安装目录运行 bash service/docker.sh --build-warp 后重试清理。保留的注册数据目录",
         "retire_pending": "WARP 设备清理待重试。请在安装目录运行 bash service/docker.sh --retry-warp-retirements。已隔离的注册数据目录",
         "cleanup_warn": "WARP 重置已提交，但旧事务工件清理未完成，将在下次重置时自动清理",
         "rollback_failed": "WARP 重置回滚未完成，事务工件已保留"
@@ -780,6 +784,7 @@
       "log_driver_unsupported": "当前 WARP 容器日志驱动不是 json-file，已跳过日志清理",
       "unknown_option": "未知选项"
     },
+    "cloudreve_volume_unknown": "无法确认数据卷归属，已停止卸载并保留该卷。请检查",
     "cloudreve_v3": {
       "create_dir": "创建 Cloudreve v3 相关目录。",
       "start": "启动 Cloudreve v3 服务",

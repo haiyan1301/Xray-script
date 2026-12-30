@@ -13,18 +13,10 @@ if [[ ! -f "${WARP_READY_FILE}" ]]; then
     exit 1
 fi
 
-# 2) 隧道必须是 Connected：优先匹配显式状态行，退回整词匹配并排除 Disconnected
-#    （Disconnected 包含 connected 子串，不能用简单子串匹配）。
+# 2) 只接受完整的 Connected 状态行，忽略错误说明里的 connected。
 command -v timeout >/dev/null 2>&1 || exit 1
 status_output="$(timeout -k 1 5 warp-cli --accept-tos status 2>/dev/null)" || exit 1
-if [[ -z "${status_output}" ]]; then
-    exit 1
-fi
-if ! grep -qiE 'Status update:[[:space:]]*Connected' <<<"${status_output}"; then
-    if ! grep -qiw 'connected' <<<"${status_output}" || grep -qiw 'disconnected' <<<"${status_output}"; then
-        exit 1
-    fi
-fi
+grep -qiE '^[[:space:]]*(Status( update)?:[[:space:]]*)?Connected[[:space:]]*$' <<<"${status_output}" || exit 1
 
 # 3) WARP 本地 SOCKS 和 socat 转发端口都必须接受连接。
 timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/${WARP_PROXY_PORT}" 2>/dev/null || exit 1
