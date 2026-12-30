@@ -39,6 +39,7 @@ function nginx_unit_is_managed() {
 
 function nginx_layout_matches() {
     local phase="$1" prefix=/usr/local/nginx command=/usr/sbin/nginx
+    local pending="${prefix}/.xray-script-service-pending"
     local unit="${NGINX_SERVICE_PATH:-/etc/systemd/system/nginx.service}"
     local conf="${NGINX_CONFIG_DIR:-/usr/local/nginx/conf}" resolved fragment overrides path
     [[ "${conf}" == "${prefix}/conf" && "${unit}" == /etc/systemd/system/nginx.service ]] || return 1
@@ -55,11 +56,13 @@ function nginx_layout_matches() {
     fi
     if [[ -e "${unit}" ]]; then
         nginx_unit_is_managed "${unit}" || return 1
-    elif [[ "${phase}" == owned && ! -e /lib/systemd/system/nginx.service &&
+    elif [[ ( "${phase}" == owned || ( "${phase}" == install && -d "${pending}" && ! -L "${pending}" ) ) &&
+        ! -e /lib/systemd/system/nginx.service &&
         ! -e /usr/lib/systemd/system/nginx.service && ! -e /etc/init.d/nginx ]] &&
         nginx_candidate_version "${prefix}/sbin/nginx" >/dev/null 2>&1; then
         # The script-built binary is present but its unit was removed: allow
-        # --service-config to recreate it and --purge to clean up.
+        # --service-config to recreate it and --purge to clean up. An interrupted
+        # first install can also retry its own pending service configuration.
         :
     elif [[ "${phase}" != install || -e /lib/systemd/system/nginx.service ||
         -e /usr/lib/systemd/system/nginx.service || -e /etc/init.d/nginx || -e "${conf}/nginx.conf" ]]; then
@@ -103,7 +106,7 @@ function nginx_site_can_replace() {
     local enabled="${NGINX_CONFIG_DIR}/sites-enabled/$1.conf"
     [[ -n "${domain}" ]] || return 0
     valid_domain_filename "${domain}" || return 1
-    [[ ! -L "${NGINX_CONFIG_DIR}/sites-available" && ! -L "${NGINX_CONFIG_DIR}/sites-enabled" &&
+    [[ ! -L "${NGINX_CONFIG_DIR}" && ! -L "${NGINX_CONFIG_DIR}/sites-available" && ! -L "${NGINX_CONFIG_DIR}/sites-enabled" &&
         ! -L "${NGINX_CONFIG_DIR}/certs" && ! -L "${NGINX_CONFIG_DIR}/certs/${domain}" &&
         ! -L "${available}" ]] || return 1
     if [[ -e "${available}" ]]; then
@@ -113,4 +116,23 @@ function nginx_site_can_replace() {
         nginx_site_is_managed "${domain}" || return 1
     fi
     return 0
+}
+
+# A retained front end still needs renewal callbacks after Xray is removed.
+# For pre-marker installations, require a managed enabled site as evidence.
+function protocol_tag_with_retained_nginx() {
+    local state="$1" tag cdn
+    tag="$(jq -r 'if (.xray.tag // "") != "" then .xray.tag
+        elif (.nginx.retainedTag | IN("cdn","sni")) then .nginx.retainedTag
+        else "" end' <<<"${state}")" || return 1
+    if [[ -z "${tag}" ]]; then
+        cdn="$(jq -r '.nginx.cdn // ""' <<<"${state}")" || return 1
+        if [[ -n "${cdn}" ]] && nginx_site_is_managed "${cdn}" && nginx_layout_matches owned; then
+            tag=cdn
+            if jq -e '(.nginx.domain // "") != ""' <<<"${state}" >/dev/null; then
+                tag=sni
+            fi
+        fi
+    fi
+    printf '%s\n' "${tag}"
 }

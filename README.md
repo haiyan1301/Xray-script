@@ -79,11 +79,12 @@
 7. 使用 SNI 获取证书时遇到 【Could not get nonce, let's try again】 请查看 [ZeroSSL 状态页](https://status.zerossl.com/)，大概率是 ZeroSSL 的【Free ACME Service】处于 【Service disruption】或【Service outage】状态。
 8. WARP Proxy 说明：
    1. 【管理配置】->【自定义分流】->【开/关 WARP Proxy】用于开启/关闭。关闭 WARP 时**已配置的 WARP 分流规则会保留**，重新开启后继续生效；容器重启策略会同步改为手动，主机/Docker 重启后不会自动恢复。
-   2. 【重置 WARP Proxy】默认保留注册身份。选择重新注册时，脚本将旧数据单独保存，验证新容器和 Xray 配置并完成提交后，才会尝试注销旧设备。注销失败会提示旧设备可能仍在 Cloudflare。原来关闭 WARP 时，重置还会确认容器已停止且自动重启已禁用。
+   2. 【重置 WARP Proxy】默认保留注册身份。选择重新注册时，脚本将旧数据单独保存，验证新容器和 Xray 配置并完成提交后，才会尝试注销旧设备。如果整次操作回滚，脚本会恢复原身份并尝试注销本次创建的设备。注销失败时会隔离待处理的注册数据。在安装目录运行 `bash service/docker.sh --retry-warp-retirements` 可重试注销。原来关闭 WARP 时，重置还会确认容器已停止且自动重启已禁用。
    3. 脚本升级后首次开启 WARP 会自动检测镜像内容指纹并按需重建镜像/容器（保留注册数据），升级后无需手动重置即可让新的容器启动逻辑生效。
    4. WARP Proxy 仅提供 TCP 代理（proxy 模式不支持 UDP），QUIC、游戏等 UDP 流量不保证可用。
    5. 启用 WARP 后，`127.0.0.1:40001/tcp` 由容器使用。请选择其他 TCP 入站端口。屏蔽规则优先于重叠的 WARP 分流规则，开启或关闭中转都一样。调整分流或 WARP 会保留 Xray 原有的运行和开机启动状态。
-   6. 首次启用超时后，容器可能还在完成注册，分流仍关闭。可用 `docker logs --tail 100 xray-script-warp` 查看进度，确认就绪后重新选择开启。要取消等待，先确认 WARP 分流已关闭，再在脚本安装目录执行 `bash service/docker.sh --disable-warp`。关闭时 Docker 状态无法确认，也可用这条命令重试。
+   6. 首次启用超时后，容器可能还在完成注册，分流仍关闭。可用 `docker logs --tail 100 xray-script-warp` 查看进度，确认就绪后重新选择开启。要取消等待，先确认 WARP 分流已关闭，再在脚本安装目录执行 `bash service/docker.sh --disable-warp`。关闭时 Docker 状态无法确认，也可用这条命令重试。重新启用原本已停用的容器若超时，会恢复其停止状态和原重启策略。
+   7. 确认卸载 Xray 后，脚本会清空自定义分流规则，同时尝试清理 WARP。若 Docker 不可用或无法确认容器已移除，会保留注册数据并发出警告。恢复 Docker 后，在安装目录运行 `bash service/docker.sh --purge-warp` 重试卸载。
 9. Xray 直连 CDN 要求 CDN 使用 HTTPS 回源（Cloudflare 为 Full 或 Full (strict)，不能使用 Flexible）；使用流式 XHTTP 时还需在 CDN 开启 HTTP/2/gRPC。建议在 VPS 防火墙/安全组中将源站 443 仅放行 CDN 回源 IP；该模式不提供伪装站点或 Cloudreve。
 10. v2026.07.28 修复 CDN 路径未同步 Nginx、多节点纯 HY2 误显示 VLESS enc、HY2 证书失败后仍生成配置，以及 ACME 邮箱误校验、X25519 新版输出解析、服务失败后仍继续分享和脚本自更新误降级等安装流程问题。
 11. v2026.08.16 修复 ACME ECC 证书列表解析、HY2/CDN 证书复用选择和重复申请失败问题；重新申请证书会强制使用 `--force`，复用证书则只重新部署已有 ACME 证书。
@@ -141,11 +142,13 @@ CDN 独立模式的配置字段为 `.nginx.cdn`（上行）和 `.nginx.cdnDown`�
 
 需要独立上下行时可选择 `packet-up` 或 `stream-up`。`auto` 由客户端决定是否分离。`stream-one` 只支持单连接，不能配置独立下行域名。旧版双域名配置在此模式下只导出上行域名的单 CDN 链接，SNI 会跳过两条分离链接。
 
-XHTTP 路径不能包含单独的 `.` 或 `..` 路径段。Nginx 后端还会拒绝以点开头的路径段，包括 `/.well-known/`，避免与隐藏文件和证书验证规则冲突。`/v1.2/api/` 可用。
+XHTTP 路径不能包含单独的 `.` 或 `..` 路径段。Nginx 后端还会拒绝以点开头的路径段，包括 `/.well-known/`，避免与隐藏文件和证书验证规则冲突。还会拒绝命中 `nginxconfig.io/limit.conf` 拦截规则的路径，例如 `/wp-admin/api/`。`/v1.2/api/` 可用。
 
 Nginx 后端会为两个域名生成各自的 443 TLS 站点，两个站点使用相同的 XHTTP path、伪装站点和 Unix socket。Xray 直连后端只保留一个 XHTTP TLS 入站，并在同一个 `tlsSettings.certificates` 数组中写入一套或两套证书，由 SNI 选择证书。两侧可分别申请证书或分别填写自定义证书；同一张覆盖两个域名的证书可以复用。CDN 必须使用 HTTPS 回源（Cloudflare 使用 Full 或 Full (strict)，不能使用 Flexible）。
 
-证书元数据分别保存在 `.nginx.certificates.cdn` / `.nginx.certificates.cdnDown`，以及直连后端的 `.xray.cdnCertHostname/Source/Fullchain/Privkey` / `.xray.cdnDownCertHostname/Source/Fullchain/Privkey`。清除下行域名时会同时清理对应站点、元数据和自动续签任务。
+证书元数据分别保存在 `.nginx.certificates.cdn` / `.nginx.certificates.cdnDown`，以及直连后端的 `.xray.cdnCertHostname/Source/Fullchain/Privkey` / `.xray.cdnDownCertHostname/Source/Fullchain/Privkey`。复用非 ACME 证书时会记录自定义来源和原文件路径。更换域名或清除下行后，脚本会在配置生效后清理不再使用的受管站点和证书副本。仍被引用的原文件会保留。
+
+脚本只会自动停止由它新签发、带有 `.xray-script-issued` 标记且已无使用者的单域名证书续期。外部证书、旧版无标记记录、通配符和多域名记录会保留，可用 `~/.acme.sh/acme.sh --list` 核对。
 
 SNI 配置中，CDN 的分享链接 Alpn 默认为 H2，如有 H3 需求，请自行在客户端修改。
 
@@ -250,6 +253,10 @@ CDN/SNI 的域名和证书可在「管理配置 -> CDN / SNI 站点管理」中�
 
 离开 Nginx 后端时，脚本只停用自己管理的 Nginx，保留安装目录。检测到系统包、其他服务单元或自定义覆盖配置时会停止接管。请先确认现有站点用途和 443 端口归属。WARP 和分流设置不会停用独立网站。
 
+仅卸载 Xray 时会保留受管 Nginx 站点、续期部署目标和对应的防火墙规则。重装交接监听端口后，脚本会在新服务和续期钩子都正常时移除旧的 Nginx 更新任务。卸载独立的 Nginx 时会保留直连 CDN 使用的域名和 ACME 邮箱。
+
+Nginx 入口需要 TCP 80 和 443，SNI 的 QUIC 还需要 UDP 443。脚本只回收有创建记录的规则。若已有来源限制，请自行核对允许的回源地址和云安全组。
+
 重装或改域名时，脚本在启用新站点前保存受影响的站点、链接、证书和配置。失败后会恢复这些文件并重新加载原站点。如果服务仍无法恢复，请按提示保留恢复目录。目录中可能含私钥，切勿公开。默认 80 端口为证书验证保留，普通请求可能被默认站点以 444 关闭。
 
 ### 安装时长参考
@@ -274,7 +281,7 @@ CDN/SNI 的域名和证书可在「管理配置 -> CDN / SNI 站点管理」中�
 
 默认从 GitHub Releases 下载预编译包。安装前会检查 SHA-256、版本、所需模块和本机运行库。旧版包可能要求更高版本的 glibc。若无法运行，可按提示选择本地编译，无需替换系统 glibc。新版发布流程在 Debian 12 容器中构建。
 
-手动和定时更新会沿用原安装方式。预编译包按发布标识和摘要检查，源码构建按 Nginx 版本、BoringSSL 和 Brotli 修订、编译选项检查。安装记录位于 `/usr/local/nginx/.xray-script-build.json`。旧版源码安装首次检查时可能需要编译一次。产物未变时跳过替换和重启。
+手动和定时更新会沿用原安装方式。预编译包按发布标识和摘要检查，源码构建按 Nginx 版本、BoringSSL 和 Brotli 修订、编译选项检查。安装记录位于 `/usr/local/nginx/.xray-script-build.json`。旧版源码安装首次检查时可能需要编译一次。产物未变时跳过替换。若上次配置服务中断，脚本会保留 `/usr/local/nginx/.xray-script-service-pending`，下次更新会先重试服务配置和待完成的重启。
 
 `/usr/local/nginx/backups/` 保留最近两份有成功标记的更新备份。旧版本未标记的备份和回滚失败的恢复目录需自行确认后处理。
 
@@ -286,7 +293,7 @@ CDN/SNI 的域名和证书可在「管理配置 -> CDN / SNI 站点管理」中�
 
 **Cloudreve:** `$HOME/.xray-script/docker/cloudreve`
 
-**Cloudflare-warp:** `$HOME/.xray-script/docker/cloudflare-warp`（含 WARP 设备注册凭据，备份/清理时按敏感数据处理）
+**Cloudflare-warp:** `$HOME/.xray-script/docker/cloudflare-warp`、同级的 `.warp-reset-transaction` 和 `.warp-retire.*` 都可能包含 WARP 注册凭据。备份或清理时按敏感数据处理。
 
 **Xray:** 见 **[Xray-install](https://github.com/XTLS/Xray-install)**
 

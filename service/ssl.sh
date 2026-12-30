@@ -219,10 +219,18 @@ function report_issue_retry() {
 }
 
 function ssl_require_managed_nginx() {
-    if [[ "${NGINX_CONFIG_PATH}" == /usr/local/nginx/conf &&
-        ( ! -e "${SSL_NGINX_COMMAND}" || "${SSL_NGINX_COMMAND}" -ef /usr/sbin/nginx ) ]]; then
-        require_managed_nginx
+    # A custom config path alone must never authorize a reload of the host
+    # service. Only a fully isolated pair of command overrides is independent.
+    if [[ "${NGINX_CONFIG_PATH}" != /usr/local/nginx/conf &&
+        -n "${SSL_NGINX_COMMAND_OVERRIDE:-}" && -n "${SSL_SYSTEMCTL_COMMAND_OVERRIDE:-}" &&
+        -x "${SSL_NGINX_COMMAND}" && -x "${SSL_SYSTEMCTL_COMMAND}" &&
+        ! "${SSL_NGINX_COMMAND}" -ef /usr/sbin/nginx &&
+        ! "${SSL_SYSTEMCTL_COMMAND}" -ef /usr/bin/systemctl &&
+        ! "${SSL_SYSTEMCTL_COMMAND}" -ef /bin/systemctl ]]; then
+        return 0
     fi
+    local NGINX_CONFIG_DIR="${NGINX_CONFIG_PATH}"
+    require_managed_nginx
 }
 
 function issue_certificate() (
@@ -493,6 +501,8 @@ EOF
     fi
 
     # 使用 acme.sh 签发 ECC 证书；首次失败时按 lib/cert.sh 的统一约定加 --debug 重试
+    local new_record=0
+    [[ -e "${HOME}/.acme.sh/${DOMAIN}_ecc" || -L "${HOME}/.acme.sh/${DOMAIN}_ecc" ]] || new_record=1
     if [[ "${operation_failed}" -eq 0 ]] &&
         ! run_with_debug_retry report_issue_retry \
             "${HOME}/.acme.sh/acme.sh" --issue -d "${DOMAIN}" \
@@ -505,6 +515,9 @@ EOF
         error_message="$(t ".${CUR_FILE}.issue.fail_ecc_issue")"
     fi
 
+    if [[ "${operation_failed}" -eq 0 && "${new_record}" == 1 ]]; then
+        mark_script_acme_record "${DOMAIN}" || print_warn "$(t '.main.certificate_marker_failed')"
+    fi
     if [[ "${operation_failed}" -eq 0 ]]; then
         cert_backup="$(mktemp -d "${cert_path}.ssl-backup.XXXXXX")" || {
             operation_failed=1
@@ -682,6 +695,9 @@ function stop_renew_certificates() {
             print_warn "$(t ".${CUR_FILE}.stop_renew.fail_cmd")"
             return 1
         }
+        if [[ "${XRAY_ACME_OWNED_ONLY:-0}" == 1 ]]; then
+            [[ "${managed_domain}" == "${DOMAIN}" ]] && script_owns_acme_record "${DOMAIN}" || return 1
+        fi
         # 执行 acme.sh 的移除命令（停止续期）
         if ! "${HOME}/.acme.sh/acme.sh" --remove -d "${managed_domain}" --ecc; then
             print_warn "$(t ".${CUR_FILE}.stop_renew.fail_cmd")"

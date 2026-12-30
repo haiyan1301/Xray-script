@@ -208,3 +208,23 @@ function run_with_debug_retry() {
     [[ -z "${notify}" ]] || "${notify}"
     "$@" --debug
 }
+
+# Only an issuance that created a new, single-host ECC record establishes
+# ownership. Selecting an existing record or installing a hook never does.
+function mark_script_acme_record() {
+    local name="$1" dir="${HOME}/.acme.sh/${1}_ecc"
+    [[ "$name" =~ ^[a-zA-Z0-9.-]+$ && -d "$dir" && ! -L "$dir" &&
+        -f "$dir/$name.conf" && ! -L "$dir/$name.conf" ]] || return 1
+    (umask 077; set -C; printf '%s\n' "$name" > "$dir/.xray-script-issued")
+}
+
+function script_owns_acme_record() {
+    local name="$1" dir="${HOME}/.acme.sh/${1}_ecc"
+    [[ "$name" =~ ^[a-zA-Z0-9.-]+$ && -d "$dir" && ! -L "$dir" &&
+        -f "$dir/$name.conf" && ! -L "$dir/$name.conf" &&
+        -f "$dir/.xray-script-issued" && ! -L "$dir/.xray-script-issued" &&
+        "$(<"$dir/.xray-script-issued")" == "$name" ]] || return 1
+    # Another application may have expanded this record to other names.
+    grep -Fxq "Le_Domain='$name'" "$dir/$name.conf" &&
+        grep -Eq "^Le_Alt='(no)?'$" "$dir/$name.conf"
+}

@@ -729,6 +729,27 @@ function validate_xray_script_archive() {
     [[ "${archive_version}" == "${expected_version}" ]]
 }
 
+# Use the same lock as handler.sh, even when running as a standalone launcher.
+# Call only from a subshell so the descriptor closes before entering the menu.
+function lock_launcher_state() {
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    exec {launcher_lock_fd}>"${SCRIPT_CONFIG_PATH}.operation.lock" || return 1
+    umask "${old_umask}"
+    flock -n "${launcher_lock_fd}"
+}
+
+function update_launcher_field() (
+    local field="$1" value="$2" updated
+    lock_launcher_state || return 1
+    updated="$(jq -e --arg field "${field}" --arg value "${value}" '.[$field] = $value' "${SCRIPT_CONFIG_PATH}")" || return 1
+    if [[ "${field}" != version ]]; then
+        backup_config "${SCRIPT_CONFIG_PATH}" || return 1
+    fi
+    write_config "${updated}" "${SCRIPT_CONFIG_PATH}"
+)
+
 function update_xray_script_transaction() (
     local remote_version="$1"
     local restart_script="$2"
@@ -859,6 +880,10 @@ function update_xray_script_transaction() (
         printf '%s\n' "${I18N_DATA['failed']}: invalid Xray-script archive" >&2
         return 1
     fi
+    # Existing crontabs invoke the scripts directly. Preserve executability
+    # even for archives extracted with restrictive permissions.
+    chmod u+x "${staging_dir}/service/nginx.sh" "${staging_dir}/tool/geodata.sh" || return 1
+    lock_launcher_state || return 1
 
     if ! mv -T -- "${PROJECT_ROOT}" "${project_backup}"; then
         return 1
@@ -935,9 +960,7 @@ function check_xray_script_version() {
     # 菜单从用户状态文件显示版本；发现漂移时同步到实际安装版本。
     state_version="$(jq -r '.version // ""' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || true)"
     if [[ "${state_version}" != "${local_version}" ]]; then
-        local synced_config=''
-        synced_config="$(jq --arg version "${local_version}" '.version = $version' "${SCRIPT_CONFIG_PATH}")" || return 1
-        write_config "${synced_config}" "${SCRIPT_CONFIG_PATH}" || return 1
+        update_launcher_field version "${local_version}" || return 1
     fi
 
     # 从 GitHub API 获取远程版本号
@@ -1075,10 +1098,7 @@ function main() {
 
     # 显式 -d 始终优先于历史保存路径；同时把默认值或规范化后的路径写回配置。
     if [[ "${script_path}" != "${PROJECT_ROOT}" ]]; then
-        SCRIPT_CONFIG="$(jq --arg path "${PROJECT_ROOT}" '.path = $path' "${SCRIPT_CONFIG_PATH}")" ||
-            _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
-        backup_config "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH} backup"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
+        update_launcher_field path "${PROJECT_ROOT}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
     fi
 
     # 设置各个子目录的路径
@@ -1115,15 +1135,9 @@ function main() {
             _error "${I18N_DATA['no_input']}"
             ;;
         esac
-        SCRIPT_CONFIG="$(jq --arg language "${LANG_PARAM}" '.language = $language' "${SCRIPT_CONFIG_PATH}")" ||
-            _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
-        backup_config "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH} backup"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
+        update_launcher_field language "${LANG_PARAM}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
     elif [[ "${LANG_PARAM}" =~ ^--lang= ]]; then
-        SCRIPT_CONFIG="$(jq --arg language "${LANG_PARAM#*=}" '.language = $language' "${SCRIPT_CONFIG_PATH}")" ||
-            _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
-        backup_config "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH} backup"
-        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
+        update_launcher_field language "${LANG_PARAM#*=}" || _error "${I18N_DATA['failed']}: ${SCRIPT_CONFIG_PATH}"
     fi
 
     # 启动主脚本，并传递快速安装选项

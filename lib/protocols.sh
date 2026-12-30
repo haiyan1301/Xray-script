@@ -484,7 +484,10 @@ function validate_xhttp_path() {
     validate_path_rules "${1:-}" 'yes' 'yes'
 }
 
-# Protect Nginx's hidden-file and ACME locations. /v1.2/ remains valid.
+# Regex locations in nginxconfig.io/limit.conf take precedence over the XHTTP
+# prefix. Match their case-insensitive substrings as well as hidden paths.
 function validate_nginx_xhttp_path() {
-    validate_xhttp_path "${1:-}" && [[ "${1:-}" != *'/.'* ]]
+    local path="${1:-}" LC_ALL=C
+    validate_xhttp_path "${path}" && [[ "${path}" != *'/.'* &&
+        ! "${path,,}" =~ (wordpress|wp-admin|wp-content|wp-includes|phpinfo|wlwmanifest|phpmyadmin|xmlrpc) ]]
 }

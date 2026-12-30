@@ -221,7 +221,7 @@ function add_nft_forward_rules() {
         [[ -n "${family}" && -n "${table}" && -n "${chain}" ]] || continue
         chain_dump="$(nft -a list chain "${family}" "${table}" "${chain}" 2>/dev/null || true)"
         if ! grep -F "iifname \"${LAN_INTERFACE}\" oifname \"${TUN_NAME}\"" <<<"${chain_dump}" |
-            grep -Fq 'comment "xray-lan"'; then
+            grep -F 'comment "xray-lan"' >/dev/null; then
             output="$(nft --echo --handle insert rule "${family}" "${table}" "${chain}" \
                 iifname "\"${LAN_INTERFACE}\"" oifname "\"${TUN_NAME}\"" accept comment '"xray-lan"')"
             handle="$(awk '/# handle [0-9]+$/ { print $NF }' <<<"${output}" | tail -n 1)"
@@ -232,7 +232,7 @@ function add_nft_forward_rules() {
             fi
         fi
         if ! grep -F "iifname \"${TUN_NAME}\" oifname \"${LAN_INTERFACE}\"" <<<"${chain_dump}" |
-            grep -Fq 'comment "xray-lan"'; then
+            grep -F 'comment "xray-lan"' >/dev/null; then
             output="$(nft --echo --handle insert rule "${family}" "${table}" "${chain}" \
                 iifname "\"${TUN_NAME}\"" oifname "\"${LAN_INTERFACE}\"" ct state established,related accept comment '"xray-lan"')"
             handle="$(awk '/# handle [0-9]+$/ { print $NF }' <<<"${output}" | tail -n 1)"

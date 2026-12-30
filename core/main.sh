@@ -28,6 +28,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)"
 source "${PROJECT_ROOT}/lib/common.sh"
 source "${PROJECT_ROOT}/lib/protocols.sh"
 source "${PROJECT_ROOT}/lib/nginx.sh"
+source "${PROJECT_ROOT}/lib/runtime-guard.sh"
 
 # 定义配置文件和相关目录/脚本的路径
 readonly SCRIPT_CONFIG_DIR="${HOME}/.xray-script"
@@ -545,20 +546,15 @@ function rollback_protocol_install() {
     local cron_snapshot_state="${4:-unavailable}"
     local nginx_artifact_journal="${5:-}"
     local transition="${6:-}"
+    local retained_active="${7:-}" retained_enabled="${8:-}"
     local rollback_status=0
     local nginx_artifacts_restored=1
     local first_install_runtime_retained=0
     local script_snapshot_restored=1
     local runtime_snapshot_restored=1
     local cron_snapshot_restored=1
-    local attempted_cdn_down='' previous_cdn_down=''
     local previous_config='' attempted_config='' new_firewall_rules='[]'
     local failed_firewall_rules='[]' firewall_rule rollback_config=''
-
-    if [[ -r "${SCRIPT_CONFIG_PATH}" ]]; then
-        attempted_cdn_down="$(jq -r '.nginx.cdnDown // ""' "${SCRIPT_CONFIG_PATH}" 2>/dev/null || true)"
-    fi
-    previous_cdn_down="$(jq -r '.nginx.cdnDown // ""' "${script_snapshot}" 2>/dev/null || true)"
 
     # Config generation opens and records ports before the service is restarted.
     # Reconcile that candidate ledger before restoring the old JSON; otherwise a
@@ -607,8 +603,9 @@ function rollback_protocol_install() {
             nginx_artifacts_restored=0
         fi
     fi
-    if [[ -n "${attempted_cdn_down}" && "${attempted_cdn_down}" != "${previous_cdn_down}" ]] &&
-        ! exec_handler '--cleanup-cdn-down' "${attempted_cdn_down}" 'renew-only'; then
+    if [[ "${script_snapshot_restored}" == 1 && "${nginx_artifacts_restored}" == 1 &&
+          -n "${attempted_config}" ]] &&
+        ! exec_handler '--cleanup-old-sites' renew-only <<<"${attempted_config}"; then
         rollback_status=1
     fi
     if [[ -n "${runtime_snapshot}" ]]; then
@@ -630,7 +627,13 @@ function rollback_protocol_install() {
             first_install_runtime_retained=1
         fi
     fi
-    if [[ -z "${runtime_snapshot}" && "${transition}" == from-nginx ]] &&
+    if [[ -z "${runtime_snapshot}" && -n "${retained_active}" ]]; then
+        if ! exec_handler '--recover-retained-nginx' "${retained_active}" "${retained_enabled}"; then
+            rollback_status=1
+            nginx_artifacts_restored=0
+            script_snapshot_restored=0
+        fi
+    elif [[ -z "${runtime_snapshot}" && "${transition}" == from-nginx ]] &&
         ! exec_handler '--release-managed-nginx'; then
         rollback_status=1
         nginx_artifacts_restored=0
@@ -678,6 +681,7 @@ function install_protocol() (
     local nginx_artifact_journal=''
     local install_lock_fd=''
     local rollback_transition='' previous_stack='' old_tag old_backend
+    local retained_active='' retained_enabled=''
     local collecting_config=0
 
     function rollback_current_protocol_install() {
@@ -685,7 +689,8 @@ function install_protocol() (
         rollback_protocol_install \
             "${script_snapshot}" "${runtime_snapshot}" \
             "${cron_snapshot}" "${cron_snapshot_state}" \
-            "${nginx_artifact_journal}" "${rollback_transition}"
+            "${nginx_artifact_journal}" "${rollback_transition}" \
+            "${retained_active}" "${retained_enabled}"
     }
 
     function finish_protocol_install_transaction() {
@@ -809,9 +814,15 @@ function install_protocol() (
         cron_current=''
     fi
 
-    old_tag="$(jq -r '.xray.tag // ""' "${script_snapshot}")" || return 1
+    old_tag="$(protocol_tag_with_retained_nginx "$(cat -- "${script_snapshot}")")" || return 1
     old_backend="$(jq -r '.xray.cdnBackend // ""' "${script_snapshot}")" || return 1
     protocol_uses_nginx "${old_tag}" "${old_backend}" && previous_stack=from-nginx
+    if [[ "${previous_stack}" == from-nginx && -z "${runtime_snapshot}" ]] && nginx_layout_matches owned; then
+        retained_active=0
+        retained_enabled=0
+        systemctl -q is-active nginx && retained_active=1
+        systemctl -q is-enabled nginx && retained_enabled=1
+    fi
     collecting_config=1
     txn_mark_mutation
     if ! exec_handler '--script-config' "${config_tag}"; then
@@ -859,15 +870,14 @@ function install_protocol() (
     # The new runtime is healthy: from here on, cleanup/share failures are
     # post-commit warnings and must never roll back a working installation.
     txn_commit
-    local old_cdn_down new_cdn_down
-    old_cdn_down="$(jq -r '.nginx.cdnDown // ""' "${script_snapshot}")"
-    new_cdn_down="$(jq -r '.nginx.cdnDown // ""' "${SCRIPT_CONFIG_PATH}")"
-    if [[ -n "${old_cdn_down}" && "${old_cdn_down}" != "${new_cdn_down}" ]] &&
-        ! exec_handler '--cleanup-cdn-down' "${old_cdn_down}"; then
-        log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+    if [[ "${previous_stack}" == from-nginx && -z "${rollback_transition}" ]] && nginx_layout_matches owned; then
+        exec_handler '--retire-web-stack' || log_warn "$(t '.handler.cdn_direct.cleanup_incomplete')" >&2
+    fi
+    if ! exec_handler '--cleanup-old-sites' < "${script_snapshot}"; then
+        log_warn "$(t '.main.old_sites_cleanup_failed')" >&2
     fi
     if ! exec_handler '--cleanup-stale-firewall'; then
-        log_warn "$(t '.main.post_install_cleanup_fail')" >&2
+        log_warn "$(t '.main.old_firewall_cleanup_failed')" >&2
     fi
     if ! cleanup_nginx_artifact_journal "${nginx_artifact_journal}"; then
         log_warn "$(t '.main.post_install_cleanup_fail') ${nginx_artifact_journal}" >&2
@@ -1092,9 +1102,12 @@ function processes_language() {
         ;;
     esac
     # 更新配置文件中的语言设置
-    backup_config "${SCRIPT_CONFIG_PATH}" || return 1
-    SCRIPT_CONFIG="$(jq --arg language "${LANG_PARAM}" '.language = $language' "${SCRIPT_CONFIG_PATH}")" || return 1
-    write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}" || return 1
+    (
+        runtime_guard_acquire_lock || exit 1
+        backup_config "${SCRIPT_CONFIG_PATH}" || exit 1
+        SCRIPT_CONFIG="$(jq --arg language "${LANG_PARAM}" '.language = $language' "${SCRIPT_CONFIG_PATH}")" || exit 1
+        write_config "${SCRIPT_CONFIG}" "${SCRIPT_CONFIG_PATH}"
+    ) || return 1
     # load_i18n 每次都从 config.json 读语言，就地重新加载后返回上层循环重绘即可，避免递归调用。
     load_i18n
 }
