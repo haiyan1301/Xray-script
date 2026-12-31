@@ -562,6 +562,7 @@ function rollback_protocol_install() {
     local transition="${6:-}"
     local retained_active="${7:-}" retained_enabled="${8:-}"
     local xray_active="${9:-}" xray_enabled="${10:-}"
+    local activation_attempted="${11:-1}"
     local rollback_status=0
     local nginx_artifacts_restored=1
     local first_install_runtime_retained=0
@@ -626,20 +627,29 @@ function rollback_protocol_install() {
     if [[ -n "${runtime_snapshot}" ]]; then
         if [[ "${script_snapshot_restored}${runtime_snapshot_restored}${nginx_artifacts_restored}" != 111 ]] ||
             ! exec_handler '--recover-runtime' "${transition}" "${xray_active}" "${xray_enabled}" \
-                "${retained_active}" "${retained_enabled}" >/dev/null; then
+                "${retained_active}" "${retained_enabled}" "${activation_attempted}" >/dev/null; then
             rollback_status=1
             script_snapshot_restored=0
             runtime_snapshot_restored=0
             nginx_artifacts_restored=0
         fi
-    elif [[ -e "${XRAY_RUNTIME_CONFIG_PATH}" ]]; then
-        # A first installation has no runtime snapshot to restore. Stop any
-        # process that may have loaded the failed config, then remove only the
-        # exact runtime file created by this attempt.
-        if ! exec_handler '--stop' >/dev/null 2>&1; then
-            rollback_status=1
-            first_install_runtime_retained=1
-        elif ! rm -f -- "${XRAY_RUNTIME_CONFIG_PATH}"; then
+    else
+        # There is no old JSON to restart from. Keep a still-running old
+        # daemon until activation, otherwise stop the failed candidate and
+        # restore the old boot policy. Only the proven candidate may be removed.
+        if [[ "${xray_active}" == 1 && "${activation_attempted}" == 0 ]] && systemctl -q is-active xray; then
+            :
+        elif [[ -n "${xray_enabled}" ]]; then
+            exec_handler '--restart' refresh 0 "${xray_enabled}" >/dev/null || first_install_runtime_retained=1
+            if [[ "${xray_active}" == 1 ]]; then
+                log_error "$(t '.main.missing_runtime_rollback')" >&2
+                rollback_status=1
+            fi
+        elif [[ -e "${XRAY_RUNTIME_CONFIG_PATH}" || -x "${XRAY_BIN_PATH_OVERRIDE:-/usr/local/bin/xray}" ]]; then
+            exec_handler '--stop' >/dev/null 2>&1 || first_install_runtime_retained=1
+        fi
+        if [[ "${first_install_runtime_retained}" == 1 ]] ||
+            { [[ -e "${XRAY_RUNTIME_CONFIG_PATH}" ]] && ! rm -f -- "${XRAY_RUNTIME_CONFIG_PATH}"; }; then
             rollback_status=1
             first_install_runtime_retained=1
         fi
@@ -694,12 +704,14 @@ function rollback_protocol_install() {
 
 function install_protocol() (
     local config_tag xray_version="${2:-}" script_snapshot='' runtime_snapshot=''
+    local xray_bin="${XRAY_BIN_PATH_OVERRIDE:-/usr/local/bin/xray}" binary_snapshot_dir=''
+    local -a install_args=()
     local cron_snapshot='' cron_snapshot_state='unavailable' cron_current=''
     local nginx_artifact_journal=''
     local install_lock_fd=''
     local rollback_transition='' previous_stack='' old_tag old_backend
-    local retained_active='' retained_enabled='' xray_active='' xray_enabled='' state
-    local collecting_config=0
+    local retained_active='' retained_enabled='' xray_active='' xray_enabled='' xray_pid='' state
+    local collecting_config=0 activation_attempted=0
     local digest_file='' digest_reader _XRAY_INSTALL_DIGEST_FD
     local expected_runtime=absent expected_script
 
@@ -715,16 +727,25 @@ function install_protocol() (
     }
 
     function run_protocol_step() {
-        protocol_files_match_install && exec_handler "$@" && protocol_files_match_install
+        protocol_files_match_install || return 1
+        local -x _XRAY_INSTALL_EXPECTED_RUNTIME="${expected_runtime}" _XRAY_INSTALL_EXPECTED_SCRIPT="${expected_script}"
+        local -x _XRAY_INSTALL_VERSION="${xray_version}" _XRAY_INSTALL_BINARY_DIR="${binary_snapshot_dir}"
+        exec_handler "$@" && protocol_files_match_install
     }
 
     function rollback_current_protocol_install() {
         txn_begin_rollback || return 0
+        # --restart can fail during cron or Nginx preparation, before it
+        # touches Xray. Keep the original daemon if systemd still sees it.
+        if [[ "${xray_pid}" =~ ^[1-9][0-9]*$ &&
+            "$(systemctl show -p MainPID --value xray.service 2>/dev/null)" == "${xray_pid}" ]]; then
+            activation_attempted=0
+        fi
         rollback_protocol_install \
             "${script_snapshot}" "${runtime_snapshot}" \
             "${cron_snapshot}" "${cron_snapshot_state}" \
             "${nginx_artifact_journal}" "${rollback_transition}" \
-            "${retained_active}" "${retained_enabled}" "${xray_active}" "${xray_enabled}"
+            "${retained_active}" "${retained_enabled}" "${xray_active}" "${xray_enabled}" "${activation_attempted}"
     }
 
     function finish_protocol_install_transaction() {
@@ -737,11 +758,19 @@ function install_protocol() (
                 # Never overwrite a manual edit, or remove a newly created
                 # runtime we cannot attribute to this transaction.
                 log_error "$(t '.main.install_config_changed')" >&2
-                printf '%s\n' "${script_snapshot}" "${runtime_snapshot}" "${nginx_artifact_journal}" "${cron_snapshot}" |
+                printf '%s\n' "${script_snapshot}" "${runtime_snapshot}" "${nginx_artifact_journal}" "${cron_snapshot}" "${binary_snapshot_dir}" |
                     sed '/^$/d' >&2
                 exit 1
             fi
             unset _XRAY_INSTALL_DIGEST_FD
+            # Put the old binary back before recovering any services. The
+            # installer already restores it on failures within --install.
+            if [[ -n "${binary_snapshot_dir}" && ( -e "${binary_snapshot_dir}/xray" || -L "${binary_snapshot_dir}/xray" ) ]] &&
+                ! mv -fT -- "${binary_snapshot_dir}/xray" "${xray_bin}"; then
+                log_error "$(t '.handler.gh_proxy.binary_restore_fail') ${binary_snapshot_dir}" >&2
+                printf '%s\n' "${script_snapshot}" "${runtime_snapshot}" "${nginx_artifact_journal}" "${cron_snapshot}" | sed '/^$/d' >&2
+                exit 1
+            fi
             # Input validation and risk refusal can fail before the first
             # write. Do not stop/restart an untouched live service in that case.
             if txn_is_mutation_started && { [[ "${collecting_config}" == 0 ]] ||
@@ -756,6 +785,10 @@ function install_protocol() (
                         "${nginx_artifact_journal}" >/dev/null 2>&1 || true
                 fi
             fi
+        fi
+        if [[ -n "${binary_snapshot_dir}" && -d "${binary_snapshot_dir}" ]]; then
+            rm -f -- "${binary_snapshot_dir}/xray" && rmdir -- "${binary_snapshot_dir}" ||
+                log_warn "$(t '.main.post_install_cleanup_fail') ${binary_snapshot_dir}" >&2
         fi
         exit "${status}"
     }
@@ -801,12 +834,6 @@ function install_protocol() (
     export XRAY_PREFILLED_CDN_BACKEND="${cdn_backend}"
     export XRAY_PREFILLED_WEB_BACKEND="${web}"
     export XRAY_PREFILLED_NGINX_MODE="${nginx_install_mode}"
-
-    # 版本切换先独立提交，再以新内核状态建立协议事务快照。
-    if [[ -n "${xray_version}" ]] &&
-        ! exec_handler '--install' "${xray_version}" 'y' 'y'; then
-        return 1
-    fi
 
     [[ -f "${SCRIPT_CONFIG_PATH}" && ! -L "${SCRIPT_CONFIG_PATH}" &&
         ! -L "${XRAY_RUNTIME_CONFIG_PATH}" && ( ! -e "${XRAY_RUNTIME_CONFIG_PATH}" || -f "${XRAY_RUNTIME_CONFIG_PATH}" ) ]] || return 1
@@ -863,9 +890,12 @@ function install_protocol() (
     old_tag="$(protocol_tag_with_retained_nginx "$(cat -- "${script_snapshot}")")" || return 1
     old_backend="$(jq -r '.xray.cdnBackend // ""' "${script_snapshot}")" || return 1
     protocol_uses_nginx "${old_tag}" "${old_backend}" && previous_stack=from-nginx
-    if [[ -n "${runtime_snapshot}" ]]; then
+    if [[ -n "${runtime_snapshot}" || -x "${xray_bin}" ]]; then
         state="$(snapshot_protocol_service xray)" || return 1
         read -r xray_active xray_enabled <<<"${state}"
+        if [[ "${xray_active}" == 1 ]]; then
+            xray_pid="$(systemctl show -p MainPID --value xray.service 2>/dev/null)" || xray_pid=''
+        fi
     fi
     if [[ "${previous_stack}" == from-nginx ]] && nginx_layout_matches owned; then
         state="$(snapshot_protocol_service nginx)" || return 1
@@ -897,9 +927,15 @@ function install_protocol() (
         return 1
     fi
 
-    if ! run_protocol_step '--install'; then
-        return 1
+    # Confirm node settings first. Keep the installer's binary snapshot until
+    # the new runtime, Nginx and renewal hooks have all succeeded.
+    if [[ -n "${xray_version}" ]]; then
+        install_args=("${xray_version}" y y)
     fi
+    if [[ ( -n "${xray_version}" || ! -x "${xray_bin}" ) && ( -e "${xray_bin}" || -L "${xray_bin}" ) ]]; then
+        binary_snapshot_dir="$(mktemp -d "$(dirname -- "${xray_bin}")/.xray-install.XXXXXX")" || return 1
+    fi
+    run_protocol_step '--install' "${install_args[@]}" || return 1
     if [[ "${config_tag,,}" == 'cdn' ]]; then
         if ! run_protocol_step '--cdn-backend' "${cdn_backend}"; then
             return 1
@@ -917,6 +953,7 @@ function install_protocol() (
     if ! run_protocol_step '--xray-config' "${web}"; then
         return 1
     fi
+    activation_attempted=1
     if ! run_protocol_step '--restart' "${previous_stack}"; then
         return 1
     fi
@@ -1027,7 +1064,6 @@ function processes_full_installation() {
     }
     XTLS_CONFIG="$(choose_xray_protocol)" || return 0
 
-    # install_protocol 会在建快照前提交已解析的内核版本。
     install_protocol "${XTLS_CONFIG}" "${resolved_version}" || true
     pause_for_menu
 }

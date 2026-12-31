@@ -46,7 +46,8 @@
   * 随机生成(格式: cw-GEMDYgwIV3_g#)
   * 自定义输入
 * REALITY 目标域名（`target`）
-  * 留空时从 `config.json` 的 `target` 列表随机选择。自填域名会检查解析、TCP 443、TLS 1.3 和 X25519。没有预设 `serverNames` 时，仅使用该域名作为 SNI。
+  * SNI 复合模式使用本机 Nginx。第一个域名用于 REALITY 直连，请将自己的域名直接解析到本机公网 IP，关闭 CDN 代理。第二个域名用于 CDN，须与第一个域名不同。
+  * 使用远程目标的 REALITY 模式允许留空，脚本会从 `config.json` 的 `target` 列表随机选择。自填域名会检查解析、TCP 443、TLS 1.3 和 X25519。没有预设 `serverNames` 时，仅使用该域名作为 SNI。
   * 启用 ML-DSA-65 时，安装程序用每个 SNI 连接远端 `target:443`。按[官方要求](https://github.com/XTLS/Xray-docs-next/blob/3bb8619a1c4bbd57a9d1f27248f661756231daf1/docs/config/transports/reality.md#L130-L136)，服务端发送的证书链 DER 总长度必须 **大于 3500 字节**。可用 `xray tls ping -ip 目标IP SNI域名` 查看 `Pinging with SNI` 下的总长度。
   * 脚本还会核对[当前 REALITY 实现](https://github.com/XTLS/REALITY/blob/4bb46b2afd8b4f1f082fbaccae34fd3c7a3f8973/conn.go#L551-L576)所需的 TLS 记录长度（含 5 字节记录头）。独立证书记录至少 3544 字节，合并握手记录至少 3662 字节（SHA-256）或 3678 字节（SHA-384）。
   * 任一 SNI 长度不足、连接超时或证书验证失败，安装都会在保存配置前停止，保留完整 SNI 列表。使用本机 Nginx 的 SNI 复合模式跳过此检查。
@@ -99,6 +100,7 @@
 20. v2026.11.15 新增出站中转：粘贴分享链接自动导入独立协议节点，支持全流量/域名策略、TCP/UDP 测试与事务回滚；发现运行 JSON 的手工出站或路由变化时停止覆盖。详见 [中转说明](docs/relay.md)。
 21. v2026.12.17 修复 WARP 重置和分流、Nginx 站点切换与回滚、上下行分享链接，以及卸载后无法重装的问题。
 22. v2026.12.30 升级 Xray 时校验并迁移脚本管理的 WARP 和中转出站。协议安装失败时恢复原有服务状态，发现外部修改时保留恢复副本。修复 Nginx 证书验证、WARP 注销重试及防火墙清理问题。
+23. v2026.12.31 「仅更新 Xray 内核」保留兼容的运行配置。「安装或重装节点」和「重新配置」按确认的参数重新生成配置，原 `/usr/local/etc/xray/config.json` 已删除时也能重装。只存在于旧运行文件的手工配置不会继承。[查看配置保护和回滚说明](docs/relay.md#手动修改-xray-json-后会怎样)
 
 ## 加密 mKCP 与 XDNS
 

@@ -5,11 +5,9 @@
 function runtime_guard_error() {
     local reason="$1"
     if [[ "${LANG_PARAM:-}" == 'zh' || "$(printf '%s\n' "${SCRIPT_CONFIG:-null}" | jq -r '.language // ""' 2>/dev/null)" == 'zh' ]]; then
-        printf '已停止重建 Xray 配置：%s\n' "${reason}" >&2
-        printf '%s\n' '请先备份运行 JSON 和脚本状态，再核对手动出站、路由及其引用；恢复脚本生成的配置后重试。现有运行配置未被自动采纳或覆盖。' >&2
+        printf '已停止本次操作：%s\n' "${reason#* / }" >&2
     else
-        printf 'Xray configuration rebuild stopped: %s\n' "${reason}" >&2
-        printf '%s\n' 'Back up the runtime JSON and script state, then reconcile manual outbounds, routing and references. Restore the script-generated configuration before retrying. Existing routing was not adopted or overwritten.' >&2
+        printf 'Operation stopped: %s\n' "${reason%% / *}" >&2
     fi
     return 1
 }
@@ -71,6 +69,41 @@ function runtime_guard_file_digest() {
     printf '%s' "${digest}"
 }
 
+# install_protocol holds the operation lock and supplies a private write
+# descriptor plus the exact file identities expected at the start of each step.
+function runtime_guard_is_install_step() {
+    [[ "${_XRAY_RUNTIME_GUARD_LOCK_INHERITED:-0}" == 1 &&
+        "${_XRAY_INSTALL_DIGEST_FD:-}" =~ ^[0-9]+$ && "${_XRAY_INSTALL_DIGEST_FD}" -ge 3 &&
+        -f "/proc/${BASHPID}/fd/${_XRAY_INSTALL_DIGEST_FD}" &&
+        "${_XRAY_INSTALL_EXPECTED_RUNTIME:-}" =~ ^(absent|[0-9a-f]{64})$ &&
+        "${_XRAY_INSTALL_EXPECTED_SCRIPT:-}" =~ ^[0-9a-f]{64}$ ]]
+}
+
+# A core-only update preserves the runtime. A confirmed node install replaces
+# it. Neither needs to reconstruct old routes, but both must detect edits made
+# during the operation, including creation of a previously absent file.
+function runtime_guard_track_files() {
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 ]]; then
+        runtime_guard_assert_current
+        return $?
+    fi
+    local runtime_digest="${1:-}" script_digest="${2:-}"
+    if [[ -z "${runtime_digest}" && -z "${script_digest}" ]]; then
+        runtime_digest="$(runtime_guard_file_digest "${XRAY_CONFIG_PATH}")" || {
+            runtime_guard_error 'cannot read runtime configuration / 无法读取运行配置'
+            return 1
+        }
+        script_digest="$(runtime_guard_file_digest "${SCRIPT_CONFIG_PATH}")" || {
+            runtime_guard_error 'cannot read script state / 无法读取脚本状态'
+            return 1
+        }
+    fi
+    _XRAY_RUNTIME_GUARD_RUNTIME_DIGEST="${runtime_digest}"
+    _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST="${script_digest}"
+    _XRAY_RUNTIME_GUARD_ARMED=1
+    runtime_guard_assert_current
+}
+
 # STATE is the old, trusted script state, not an automatically adopted runtime.
 # A legacy installation without a snapshot needs a generation of that old state
 # supplied by the caller in EXPECTED; that generation must have no side effects.
@@ -89,7 +122,7 @@ function runtime_guard_begin() {
     }
     if [[ "${runtime_digest}" == 'absent' ]]; then
         if [[ "${saved}" != 'null' ]]; then
-            runtime_guard_error 'the previously managed runtime JSON is missing / 已管理的运行 JSON 已丢失'
+            runtime_guard_error 'the previously managed runtime JSON is missing, reinstall the node / 运行配置已丢失，请重新安装节点'
             return 1
         fi
     else
@@ -112,7 +145,7 @@ function runtime_guard_begin() {
             return 1
         fi
         if [[ "$(printf '%s\n' "${saved}" | jq -r '.sha256')" != "$(printf '%s\n' "${actual}" | jq -r '.sha256')" ]]; then
-            runtime_guard_error 'manual outbound/routing/inbound changes detected / 检测到手动修改出站、路由或入口'
+            runtime_guard_error 'possible manual outbound/routing/inbound changes, check the runtime or reinstall the node / 出站、路由或入口与脚本记录不一致，请核对配置或重新安装节点'
             return 1
         fi
         # Keep the verified legacy baseline in memory so resets/upgrades can

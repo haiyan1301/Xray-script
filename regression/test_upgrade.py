@@ -45,7 +45,12 @@ case "$1 $2" in
     "-version ") echo "Xray 26.12.22 (test)" ;;
     "run -test")
         if [[ "${!#}" == stdin: ]]; then
+            touch "$HOME/probed"
             echo 'SOCKS settings.servers has been removed' >&2; exit 1
+        fi
+        if [[ "$failure" == compatible ]]; then
+            jq -e '.log.access=="none"' "${!#}" >/dev/null
+            exit $?
         fi
         [[ "$failure" != validation ]] || exit 6
         jq -e '.outbounds[0].settings.address=="127.0.0.1" and
@@ -92,6 +97,89 @@ class CoreUpgrade(unittest.TestCase):
             result = subprocess.run(["bash", "-c", SETUP + body], env=env, cwd=ROOT,
                                     capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=25)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_menu_upgrade_preserves_custom_json_without_adopting_routes(self):
+        self.shell(r"""
+handler_xray_version() { [[ "$*" == 'release n' ]] && echo v26.12.22; }
+failure=compatible
+touch "$HOME/running"
+for mode in changed legacy custom; do (
+    case "$mode" in
+    changed) jq '.outbounds[0].settings.servers[0].port=40002' "$HOME/before" > "$XRAY_CONFIG_PATH" ;;
+    legacy) jq 'del(.xray.runtimeRoutingSnapshot)' "$HOME/state" > "$SCRIPT_CONFIG_PATH" ;;
+    custom) printf ' { "inbounds" : [] }\n\n' > "$XRAY_CONFIG_PATH" ;;
+    esac
+    cp "$XRAY_CONFIG_PATH" "$HOME/edited"
+    jq 'del(.xray.version)' "$SCRIPT_CONFIG_PATH" > "$HOME/old"
+    main --install release y > "$HOME/log" 2>&1 || { cat "$HOME/log"; exit 1; }
+    cmp "$XRAY_CONFIG_PATH" "$HOME/edited"
+    cmp "$HOME/old" <(jq 'del(.xray.version)' "$SCRIPT_CONFIG_PATH")
+    jq -e '.xray.version=="v26.12.22"' "$SCRIPT_CONFIG_PATH"
+    [[ -f "$HOME/running" && ! -e "$HOME/enabled" && ! -e "$HOME/probed" ]]
+    if grep -Eq 'manual outbound|Back up|请先备份|config_update' "$HOME/log"; then exit 2; fi
+    cp "$HOME/state" "$SCRIPT_CONFIG_PATH"; cp "$HOME/before" "$XRAY_CONFIG_PATH"
+    cp "$HOME/original" "$XRAY_BIN_PATH"
+); done
+""")
+
+    def test_rejected_custom_runtime_never_migrates_based_on_tag_alone(self):
+        self.shell(r"""
+jq '.routing.rules += [{"domain":["domain:edited.example"],"outboundTag":"warp"}]' "$HOME/before" > "$XRAY_CONFIG_PATH"
+cp "$XRAY_CONFIG_PATH" "$HOME/edited"
+if main --install v26.12.22 y y > "$HOME/log" 2>&1; then exit 1; fi
+grep -q 'incompatible_runtime' "$HOME/log"
+[[ ! -e "$HOME/probed" ]]
+cmp "$XRAY_CONFIG_PATH" "$HOME/edited"
+cmp "$SCRIPT_CONFIG_PATH" "$HOME/state"
+cmp "$XRAY_BIN_PATH" "$HOME/original"
+""")
+
+    def test_legacy_migration_requires_a_matching_independent_rendering(self):
+        self.shell(r"""
+jq 'del(.xray.runtimeRoutingSnapshot)' "$HOME/state" > "$SCRIPT_CONFIG_PATH"
+cp "$SCRIPT_CONFIG_PATH" "$HOME/legacy"
+runtime_guard_expected_runtime() { cat "$HOME/before"; }
+jq '.outbounds[0].settings.servers[0].port=40123' "$HOME/before" > "$XRAY_CONFIG_PATH"
+if main --install v26.12.22 y y > "$HOME/log" 2>&1; then exit 1; fi
+if grep -Eq 'manual outbound|Back up|请先备份|config_update' "$HOME/log"; then exit 2; fi
+cmp "$HOME/legacy" "$SCRIPT_CONFIG_PATH"
+cmp "$HOME/original" "$XRAY_BIN_PATH"
+cp "$HOME/before" "$XRAY_CONFIG_PATH"
+main --install v26.12.22 y y
+jq -e '.outbounds[0].settings.address=="127.0.0.1"' "$XRAY_CONFIG_PATH"
+snapshot="$(runtime_routing_snapshot "$(cat "$XRAY_CONFIG_PATH")")"
+jq -e --argjson snapshot "$snapshot" '.xray.runtimeRoutingSnapshot==$snapshot' "$SCRIPT_CONFIG_PATH"
+""")
+
+    def test_core_only_update_with_missing_config_keeps_live_process(self):
+        self.shell(r"""
+rm "$XRAY_CONFIG_PATH"
+touch "$HOME/running"
+if main --install v26.12.22 y y > "$HOME/log" 2>&1; then exit 1; fi
+grep -q 'missing_runtime' "$HOME/log"
+[[ -f "$HOME/running" && ! -e "$HOME/calls" && ! -e "$XRAY_CONFIG_PATH" ]]
+cmp "$SCRIPT_CONFIG_PATH" "$HOME/state"
+cmp "$XRAY_BIN_PATH" "$HOME/original"
+""")
+
+    def test_upgrade_cannot_turn_off_incremental_protection(self):
+        self.shell(r"""
+runtime_guard_disarm
+failure=compatible
+jq '.outbounds += [{"tag":"manual","protocol":"freedom"}]' "$HOME/before" > "$XRAY_CONFIG_PATH"
+cp "$XRAY_CONFIG_PATH" "$HOME/edited"
+main --install v26.12.22 y y
+handler_warp() { touch "$HOME/unexpected"; }
+handler_relay() { touch "$HOME/unexpected"; }
+handler_routing() { touch "$HOME/unexpected"; }
+handler_prepare_protocol_services() { touch "$HOME/unexpected"; }
+for option in --warp --relay --routing --xray-config --script-config --reset-warp --cdn-backend; do
+    if main "$option" > "$HOME/log" 2>&1; then exit 1; fi
+    grep -q 'manual outbound/routing/inbound changes' "$HOME/log"
+done
+[[ ! -e "$HOME/unexpected" ]]
+cmp "$XRAY_CONFIG_PATH" "$HOME/edited"
+""")
 
     def test_upgrade_migrates_only_generated_peers_and_preserves_lifecycle(self):
         self.shell(r"""

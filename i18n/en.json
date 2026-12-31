@@ -24,6 +24,7 @@
     "retry_debug": "First attempt failed, trying again with debug mode..."
   },
   "main": {
+    "missing_runtime_rollback": "The original config.json was already missing. The old node could not be restarted. Retry the installation.",
     "not_support": "This feature is available only when CDN or SNI mode is currently installed",
     "rollback_fail": "The previous runtime could not be fully restored after the new configuration failed; check Xray and Nginx immediately",
     "install_busy": "Another protocol installation or reconfiguration is already running",
@@ -333,7 +334,9 @@
       "install_fail": "Xray installation failed",
       "xray_missing": "The installer finished, but the xray command is still unavailable",
       "version_mismatch": "The installer finished, but the installed Xray version does not match the selected version",
-      "config_commit_fail": "Xray was installed, but the prepared version configuration could not be committed",
+      "missing_runtime": "The previously managed runtime JSON is missing. The core is unchanged. Reinstall the node from the main menu.",
+      "incompatible_runtime": "The new core could not validate the existing configuration. Update stopped. See the Xray error below.",
+      "config_commit_fail": "The Xray core switch failed. The saved version is unchanged.",
       "binary_restore_fail": "The previous Xray binary could not be restored; recovery data was retained at:"
     },
     "multi": {
@@ -578,7 +581,8 @@
     "password": "Enter password (default auto-generated): ",
     "target": "Enter target domain (default random): ",
     "only_change_domain": "Only change domain [Y/n]: ",
-    "domain": "Enter website domain (for Reality): ",
+    "sni_domain_tip": "Point your own domain directly to this server's public IP. Do not use a third-party domain or enable CDN proxying for this domain.",
+    "domain": "Enter the direct REALITY domain for SNI mode: ",
     "cdn": "Enter website domain (for CDN): ",
     "cdn_down": "Enter an optional downlink CDN domain (leave empty to disable splitting): ",
     "email": "Enter ACME account email: ",

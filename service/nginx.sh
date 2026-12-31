@@ -1220,6 +1220,12 @@ EOF
     # supplementary group，并恢复此前因目录/权限问题进入 failed 的服务。
     for service in nginx xray; do
         [[ -d "${NGINX_PENDING_DIR}/${service}" && ! -L "${NGINX_PENDING_DIR}/${service}" ]] || continue
+        # A node install activates Xray after generating and testing its new
+        # config. Restarting it here would load the stale or deleted JSON.
+        if [[ "${service}" == xray ]] && runtime_guard_is_install_step; then
+            rmdir -- "${NGINX_PENDING_DIR}/${service}" || return 1
+            continue
+        fi
         # Do not reactivate a service stopped by the administrator between retries.
         state="$(systemctl show -p ActiveState --value "${service}.service")" || return 1
         case "${state}" in

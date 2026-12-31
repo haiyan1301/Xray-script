@@ -193,6 +193,18 @@ function xray_runtime_owns_tcp_443() {
 }
 
 function xray_runtime_conflicts_with_nginx() {
+    # A deleted or edited JSON says nothing about an already running daemon.
+    # During a node replacement also check actual TCP/UDP listeners. ss may
+    # hide process names in a container but still expose the owning UID.
+    local listeners uid
+    if [[ "${_XRAY_REPLACE_NODE:-0}" == 1 ]] &&
+        listeners="$(ss -H -lntupe '( sport = :80 or sport = :443 )' 2>/dev/null)" && [[ -n "${listeners}" ]]; then
+        [[ "${listeners}" == *'("xray",pid='* ]] && return 0
+        if uid="$(id -u xray 2>/dev/null)" && [[ "${uid}" =~ ^[1-9][0-9]*$ &&
+            "${listeners}" =~ [[:space:]]uid:${uid}([[:space:]]|$) ]]; then
+            return 0
+        fi
+    fi
     [[ -r "${XRAY_CONFIG_PATH}" ]] || return 1
     jq -e '
         any(.inbounds[]?;
@@ -228,31 +240,41 @@ function get_xray_runtime_cert_dir() {
 }
 
 function recover_saved_nginx_state() {
-    local active="$1" enabled="$2"
+    local active="$1" enabled="$2" restore_status=0
     [[ "${active}" =~ ^[01]$ && "${enabled}" =~ ^[01]$ ]] || return 1
     require_managed_nginx owned || return 1
     if [[ "${active}" == 1 ]]; then
         validate_nginx_effective_config || return 1
     fi
-    restore_nginx_service_state "${active}" "${enabled}" || return 1
+    # An unavailable Cloudreve backend must not prevent recovery of the
+    # other virtual hosts and listeners on this Nginx instance.
+    handler_restore_configured_web_backend || restore_status=1
+    # The enclosing rollback decides whether the Xray process is a failed
+    # candidate or the only still-running copy of a deleted configuration.
+    restore_nginx_service_state "${active}" "${enabled}" keep-xray || return 1
     # An existing master may still have the candidate configuration in memory.
     if [[ "${active}" == 1 ]]; then
         systemctl -q reload nginx && systemctl -q is-active nginx || return 1
     fi
+    return "${restore_status}"
 }
 
 function handler_recover_runtime_services() {
     local restore_status=0 xray_active="${2:-}" xray_enabled="${3:-}"
     local nginx_active="${4:-}" nginx_enabled="${5:-}"
+    local activation_attempted="${6:-1}" keep_running=0
     if [[ -n "${xray_active}${xray_enabled}" ]]; then
         [[ "${xray_active}" =~ ^[01]$ && "${xray_enabled}" =~ ^[01]$ ]] || return 1
     fi
-    if systemctl -q is-active xray && ! systemctl -q stop xray; then
-        return 1
+    if systemctl -q is-active xray; then
+        if [[ "${xray_active}" == 1 && "${activation_attempted}" == 0 ]]; then
+            keep_running=1
+        else
+            systemctl -q stop xray || return 1
+        fi
     fi
     if current_protocol_uses_nginx; then
         if [[ -n "${nginx_active}" ]]; then
-            handler_restore_configured_web_backend || restore_status=1
             recover_saved_nginx_state "${nginx_active}" "${nginx_enabled}" || restore_status=1
         elif [[ -z "${xray_active}" ]]; then
             handler_restore_configured_web_backend || restore_status=1
@@ -266,7 +288,9 @@ function handler_recover_runtime_services() {
         handler_cloudreve_v3 'stop' || restore_status=1
         handler_cloudreve_v4 'stop' || restore_status=1
     fi
-    if [[ -n "${xray_active}" ]]; then
+    if [[ "${keep_running}" == 1 ]]; then
+        systemctl -q is-active xray || restore_status=1
+    elif [[ -n "${xray_active}" ]]; then
         handler_restart refresh "${xray_active}" "${xray_enabled}" || restore_status=1
     else
         handler_start || restore_status=1
@@ -2582,7 +2606,13 @@ function save_protocol_settings() {
     # --cdn-backend 尚未写盘，预检须使用这次安装选择的后端。
     validate_protocol_port_conflicts "${XRAY_PREFILLED_CDN_BACKEND:-}" || return 1
     check_mldsa65_targets || return 1
-    if [[ -x "${XRAY_BIN_PATH}" ]]; then
+    # A full install will change the binary after confirmation. Check the
+    # selected version here, then probe its features during config generation.
+    if [[ "${_XRAY_REPLACE_NODE:-0}" == 1 && -n "${_XRAY_INSTALL_VERSION:-}" ]]; then
+        if script_uses_xdns; then
+            xdns_authorize_version "${_XRAY_INSTALL_VERSION}" y || return 1
+        fi
+    elif [[ -x "${XRAY_BIN_PATH}" ]]; then
         prepare_xdns_runtime y || return 1
     fi
     confirm_protocol_install_summary || return 1
@@ -3458,10 +3488,9 @@ function handler_multi_xray_config() {
 # =============================================================================
 function handler_xray_config() {
     local skip_vlessenc="${1:-0}"
-    # 打印绿色的 Xray 配置更新提示
-    log_config "$(t ".${CUR_FILE}.xray.config_update")" >&2
     if [[ "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]]; then
         runtime_guard_preflight || return 1
+        log_config "$(t ".${CUR_FILE}.xray.config_update")" >&2
     fi
     normalize_and_validate_xray_state || return 1
     normalize_and_validate_relay_state || return 1
@@ -5869,13 +5898,18 @@ function restore_xray_binary_snapshot() {
 function restore_xray_install_snapshot() {
     local snapshot_dir="$1" binary_existed="$2"
     local was_active="$3" was_enabled="$4"
-    local restore_status=0 service_query_status=0
+    local restore_status=0 service_query_status=0 original_pid="${5:-}" keep_running=0
 
     # The upstream installer can stop the old daemon or start the replacement
     # before it reports failure. Stop that process before putting the old binary
     # back, then restore the service's previous active/enabled state explicitly.
     if systemctl -q is-active xray; then
-        if ! systemctl -q stop xray; then
+        if [[ "${original_pid}" =~ ^[1-9][0-9]*$ &&
+            "$(systemctl show -p MainPID --value xray.service 2>/dev/null)" == "${original_pid}" ]]; then
+            # --manually-restart-later left the original daemon in memory.
+            # It may have no usable config.json to restart from.
+            keep_running=1
+        elif ! systemctl -q stop xray; then
             echo "Xray install rollback could not stop the replacement service; binary recovery data retained at: ${snapshot_dir}" >&2
             return 1
         fi
@@ -5902,7 +5936,7 @@ function restore_xray_install_snapshot() {
     elif systemctl -q is-enabled xray && ! systemctl -q disable xray; then
         restore_status=1
     fi
-    if [[ "${was_active}" -eq 1 ]]; then
+    if [[ "${was_active}" == 1 && "${keep_running}" == 0 ]]; then
         systemctl reset-failed xray 2>/dev/null || true
         if ! systemctl -q start xray || ! systemctl -q is-active xray; then
             restore_status=1
@@ -5977,18 +6011,40 @@ function cleanup_new_xray_installer_runtime() {
     rm -f -- "${XRAY_CONFIG_PATH}"
 }
 
+# Called only when the new binary has already rejected the original JSON.
+# A legacy install can prove ownership by an exact, read-only reconstruction.
+# Never let that check re-arm the caller's guard or adopt unverified routes.
+function can_migrate_xray_outbounds() (
+    local runtime="$1" snapshot
+    jq -e 'any(.outbounds[];
+        ((.tag == "warp" and .protocol == "socks") or ((.tag // "") | startswith("xray-script-relay-"))) and
+        (.settings.servers? != null or .settings.vnext? != null))' <<<"${runtime}" >/dev/null 2>&1 || return 1
+    snapshot="$(runtime_routing_snapshot "${runtime}")" || return 1
+    if jq -e '.xray.runtimeRoutingSnapshot == null' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+        runtime_guard_disarm
+        runtime_guard_preflight >/dev/null 2>&1 || return 1
+    fi
+    jq -e --argjson snapshot "${snapshot}" '.xray.runtimeRoutingSnapshot == $snapshot' <<<"${SCRIPT_CONFIG}" >/dev/null &&
+        xray_requires_flat_outbounds
+)
+
 # The upstream installer normally starts the replacement with the old JSON.
 # Defer that restart for an existing managed runtime. Validate the new core
 # first, and keep the exact original bytes until activation and metadata commit.
 function commit_xray_upgrade() {
     local stage="$1" state="$2" active="$3" enabled="$4"
     local runtime snapshot digest backup='' previous_digest="${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}"
+    local validation_output
     runtime_guard_assert_current || return 1
     runtime="$(cat -- "${XRAY_CONFIG_PATH}")" || return 1
-    if jq -e 'any(.outbounds[];
-        ((.tag == "warp" and .protocol == "socks") or ((.tag // "") | startswith("xray-script-relay-"))) and
-        (.settings.servers? != null or .settings.vnext? != null))' <<<"${runtime}" >/dev/null &&
-        xray_requires_flat_outbounds; then
+    # Compatible custom JSON stays byte-for-byte intact. Never trust an
+    # outbound just because its tag happens to match a script-generated one.
+    if ! validation_output="$(validate_xray_runtime_config "${XRAY_CONFIG_PATH}" 2>&1)"; then
+        if ! can_migrate_xray_outbounds "${runtime}"; then
+            log_error "$(t '.handler.gh_proxy.incompatible_runtime')" >&2
+            printf '%s\n' "${validation_output}" >&2
+            return 1
+        fi
         runtime="$(flatten_managed_outbounds "${runtime}")" || return 1
         snapshot="$(runtime_routing_snapshot "${runtime}")" || return 1
         state="$(jq --argjson snapshot "${snapshot}" '.xray.runtimeRoutingSnapshot = $snapshot' <<<"${state}")" || return 1
@@ -6001,8 +6057,6 @@ function commit_xray_upgrade() {
             return 1
         fi
         _XRAY_RUNTIME_GUARD_RUNTIME_DIGEST="${digest%% *}"
-    else
-        validate_xray_runtime_config "${XRAY_CONFIG_PATH}" || return 1
     fi
     if runtime_guard_assert_current && handler_restart refresh "${active}" "${enabled}" &&
         runtime_guard_assert_current && mv -fT -- "${stage}" "${SCRIPT_CONFIG_PATH}"; then
@@ -6028,7 +6082,7 @@ function handler_install() {
     local resolved_version="${3:-n}"
     local staged_config='' staged_script_config=''
     local binary_snapshot_dir='' binary_parent='' binary_existed=0
-    local service_was_active=0 service_was_enabled=0 service_query_status=0
+    local service_was_active=0 service_was_enabled=0 service_query_status=0 service_pid=''
     local runtime_was_absent=0 installer_status=0
     local -a restart_options=()
 
@@ -6036,6 +6090,24 @@ function handler_install() {
     resolved_version="${resolved_version,,}"
     if [[ "${resolved_version}" == 'y' && "${force_install}" != 'y' ]]; then
         return 1
+    fi
+    # Direct callers may not have gone through main. Scope byte-only checks
+    # to this install so a later incremental operation still verifies routing.
+    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" != 1 ]]; then
+        local _XRAY_RUNTIME_GUARD_ARMED=0 _XRAY_RUNTIME_GUARD_RUNTIME_DIGEST _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST
+        runtime_guard_track_files || return 1
+    fi
+    runtime_guard_assert_current || return 1
+    if [[ "${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}" == absent ]]; then
+        runtime_was_absent=1
+        local installed=false
+        [[ ! -x "${XRAY_BIN_PATH}" ]] || installed=true
+        if [[ "${_XRAY_REPLACE_NODE:-0}" != 1 ]] &&
+            jq -e --argjson installed "${installed}" '.xray | .runtimeRoutingSnapshot != null or
+                ($installed and (.tag // "") != "" and (.version // "") != "")' <<<"${SCRIPT_CONFIG}" >/dev/null; then
+            log_error "$(t '.handler.gh_proxy.missing_runtime')" >&2
+            return 1
+        fi
     fi
 
     # 宿主机已预装 Xray 且非强制重装时，直接读取本地二进制版本并补齐 .xray.version，
@@ -6092,8 +6164,7 @@ function handler_install() {
         local script_content
         script_content="$(fetch_xray_install_script "${use_gh_proxy_reply}")" || return 1
 
-        if [[ -f "${XRAY_CONFIG_PATH}" ]]; then
-            runtime_guard_preflight || return 1
+        if [[ "${runtime_was_absent}" == 0 || "${_XRAY_REPLACE_NODE:-0}" == 1 ]]; then
             restart_options=(--manually-restart-later)
         fi
 
@@ -6114,24 +6185,32 @@ function handler_install() {
             rm -f -- "${staged_config}"
             return 1
         }
-        binary_snapshot_dir="$(mktemp -d "${binary_parent}/.xray-install.XXXXXX")" || {
+        if [[ "${_XRAY_REPLACE_NODE:-0}" == 1 && -n "${_XRAY_INSTALL_BINARY_DIR:-}" ]]; then
+            binary_snapshot_dir="${_XRAY_INSTALL_BINARY_DIR}"
+            if [[ "${binary_snapshot_dir}" != "${binary_parent}/.xray-install."?????? ||
+                ! -d "${binary_snapshot_dir}" || -L "${binary_snapshot_dir}" || ! -O "${binary_snapshot_dir}" ]]; then
+                rm -f -- "${staged_config}"
+                return 1
+            fi
+        elif ! binary_snapshot_dir="$(mktemp -d "${binary_parent}/.xray-install.XXXXXX")"; then
             rm -f -- "${staged_config}"
-            staged_config=''
             return 1
-        }
+        fi
         if [[ -e "${XRAY_BIN_PATH}" || -L "${XRAY_BIN_PATH}" ]]; then
             if [[ -d "${XRAY_BIN_PATH}" ]] ||
-                ! cp -a -- "${XRAY_BIN_PATH}" "${binary_snapshot_dir}/xray"; then
-                rm -f -- "${staged_config}"
+                ! cp -a -- "${XRAY_BIN_PATH}" "${binary_snapshot_dir}/xray.tmp" ||
+                ! mv -T -- "${binary_snapshot_dir}/xray.tmp" "${binary_snapshot_dir}/xray"; then
+                rm -f -- "${staged_config}" "${binary_snapshot_dir}/xray.tmp"
                 rmdir -- "${binary_snapshot_dir}" 2>/dev/null || true
-                staged_config=''
-                binary_snapshot_dir=''
                 return 1
             fi
             binary_existed=1
         fi
         if systemctl -q is-active xray; then
             service_was_active=1
+            if [[ "${#restart_options[@]}" -gt 0 ]]; then
+                service_pid="$(systemctl show -p MainPID --value xray.service 2>/dev/null)" || service_pid=''
+            fi
         else
             service_query_status=$?
             if [[ "${service_query_status}" -ne 3 && "${service_query_status}" -ne 4 ]]; then
@@ -6142,51 +6221,37 @@ function handler_install() {
             fi
         fi
         systemctl -q is-enabled xray && service_was_enabled=1
-        # The upstream's initial {} is not a user configuration. Track its
-        # provenance before invoking the verified installer, never in preflight.
-        if [[ ! -e "${XRAY_CONFIG_PATH}" && ! -L "${XRAY_CONFIG_PATH}" ]] &&
-            [[ "$(printf '%s\n' "${SCRIPT_CONFIG}" | jq -r '.xray.runtimeRoutingSnapshot // empty')" == '' ]]; then
-            runtime_was_absent=1
+        if ! runtime_guard_assert_current; then
+            rm -f -- "${staged_config}"
+            discard_xray_binary_snapshot "${binary_snapshot_dir}" || true
+            return 1
         fi
         bash -s -- install --version "${CONFIG_DATA['version']}" "${restart_options[@]}" <<<"${script_content}" || installer_status=$?
         cleanup_new_xray_installer_runtime "${runtime_was_absent}" || installer_status=1
         if [[ "${installer_status}" -ne 0 ]]; then
-            [[ -z "${staged_config}" ]] || rm -f -- "${staged_config}"
             log_error "$(t ".${CUR_FILE}.gh_proxy.install_fail")" >&2
-            if [[ -n "${binary_snapshot_dir}" ]] &&
-                ! restore_xray_install_snapshot "${binary_snapshot_dir}" "${binary_existed}" \
-                    "${service_was_active}" "${service_was_enabled}"; then
-                log_error 'Xray installation rollback failed.' >&2
-            fi
-            return 1
-        fi
-        if ! xray_binary_version_matches "${CONFIG_DATA['version']}"; then
-            [[ -z "${staged_config}" ]] || rm -f -- "${staged_config}"
+        elif ! xray_binary_version_matches "${CONFIG_DATA['version']}"; then
             log_error "$(t ".${CUR_FILE}.gh_proxy.version_mismatch" ".${CUR_FILE}.gh_proxy.xray_missing")" >&2
-            if [[ -n "${binary_snapshot_dir}" ]] &&
-                ! restore_xray_install_snapshot "${binary_snapshot_dir}" "${binary_existed}" \
-                    "${service_was_active}" "${service_was_enabled}"; then
-                log_error 'Xray installation rollback failed.' >&2
-            fi
-            return 1
-        fi
-        if [[ "${#restart_options[@]}" -gt 0 ]]; then
-            commit_xray_upgrade "${staged_config}" "${staged_script_config}" \
-                "${service_was_active}" "${service_was_enabled}" || installer_status=1
-        elif runtime_guard_assert_current && mv -fT -- "${staged_config}" "${SCRIPT_CONFIG_PATH}"; then
-            SCRIPT_CONFIG="${staged_script_config}"
-        else
             installer_status=1
+        else
+            # A node install tests and activates the new JSON later. Its
+            # previous JSON may be missing or unusable by the selected core.
+            if [[ "${runtime_was_absent}" == 0 && "${_XRAY_REPLACE_NODE:-0}" != 1 ]]; then
+                commit_xray_upgrade "${staged_config}" "${staged_script_config}" \
+                    "${service_was_active}" "${service_was_enabled}" || installer_status=1
+            elif runtime_guard_assert_current && mv -fT -- "${staged_config}" "${SCRIPT_CONFIG_PATH}"; then
+                SCRIPT_CONFIG="${staged_script_config}"
+            else
+                installer_status=1
+            fi
+            [[ "${installer_status}" == 0 ]] || log_error "$(t ".${CUR_FILE}.gh_proxy.config_commit_fail")" >&2
         fi
         if [[ "${installer_status}" -ne 0 ]]; then
             rm -f -- "${staged_config}"
-            staged_config=''
-            if [[ -n "${binary_snapshot_dir}" ]] &&
-                ! restore_xray_install_snapshot "${binary_snapshot_dir}" "${binary_existed}" \
-                    "${service_was_active}" "${service_was_enabled}"; then
+            if ! restore_xray_install_snapshot "${binary_snapshot_dir}" "${binary_existed}" \
+                "${service_was_active}" "${service_was_enabled}" "${service_pid}"; then
                 log_error 'Xray installation rollback failed.' >&2
             fi
-            log_error "$(t ".${CUR_FILE}.gh_proxy.config_commit_fail")" >&2
             return 1
         fi
         staged_config=''
@@ -6195,7 +6260,8 @@ function handler_install() {
             # a concurrent state edit. The upgrade has verified the runtime.
             runtime_guard_refresh_script_digest "${SCRIPT_CONFIG}" "${_XRAY_RUNTIME_GUARD_RUNTIME_DIGEST}" || return 1
         fi
-        if ! discard_xray_binary_snapshot "${binary_snapshot_dir}"; then
+        if [[ "${binary_snapshot_dir}" != "${_XRAY_INSTALL_BINARY_DIR:-}" ]] &&
+            ! discard_xray_binary_snapshot "${binary_snapshot_dir}"; then
             log_warn "Xray binary recovery data was left at: ${binary_snapshot_dir}" >&2
         fi
     fi
@@ -6421,7 +6487,7 @@ function restore_nginx_service_state() {
 
     if [[ "${should_be_active}" -eq 1 ]]; then
         # A failed direct-Xray listener may still own TCP/443.
-        if systemctl -q is-active xray && ! systemctl -q stop xray; then
+        if [[ "${3:-}" != keep-xray ]] && systemctl -q is-active xray && ! systemctl -q stop xray; then
             restore_status=1
         fi
         if ! systemctl -q is-active nginx && ! systemctl -q start nginx; then
@@ -9388,6 +9454,8 @@ function main() {
 
     local option="$1" # 获取第一个参数作为操作选项
     shift             # 移除第一个参数，剩下的参数留给具体函数处理
+    local _XRAY_REPLACE_NODE=0
+    local _XRAY_RUNTIME_GUARD_ARMED=0 _XRAY_RUNTIME_GUARD_RUNTIME_DIGEST _XRAY_RUNTIME_GUARD_SCRIPT_DIGEST
 
     # Serialize the whole operation through restart/rollback. Read-only
     # commands remain available when a manual routing conflict needs repair.
@@ -9400,15 +9468,36 @@ function main() {
         # Serialize shared state and service changes, including the whole
         # update. These actions need no Xray routing baseline to repair a site.
         runtime_guard_acquire_lock || return 1
+        if runtime_guard_is_install_step; then
+            runtime_guard_track_files "${_XRAY_INSTALL_EXPECTED_RUNTIME}" "${_XRAY_INSTALL_EXPECTED_SCRIPT}" || return 1
+        fi
         SCRIPT_CONFIG="$(jq -e 'select(type == "object")' "${SCRIPT_CONFIG_PATH}")" || return 1
         ;;
     --relay|--routing|--routing-manage|--warp|--reset-warp|--reverse|--lan-enable|--lan-disable|--lan-add|--lan-remove|--script-config|--xray-config|--change-port|--change-domain|--change-cdn-down|--cdn-backend|--quick|--install)
         runtime_guard_acquire_lock || return 1
-        SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
+        case "${option}" in
+        --quick) _XRAY_REPLACE_NODE=1 ;;
+        --install|--script-config|--cdn-backend|--xray-config)
+            # Only the locked parent installation may replace an old runtime.
+            # Standalone config commands keep the incremental routing checks.
+            if runtime_guard_is_install_step; then
+                runtime_guard_track_files "${_XRAY_INSTALL_EXPECTED_RUNTIME}" "${_XRAY_INSTALL_EXPECTED_SCRIPT}" || return 1
+                _XRAY_REPLACE_NODE=1
+            fi
+            ;;
+        esac
+        if [[ ( "${option}" == --install || "${option}" == --quick ) && "${_XRAY_RUNTIME_GUARD_ARMED}" == 0 ]]; then
+            runtime_guard_track_files || return 1
+        fi
+        SCRIPT_CONFIG="$(jq -e 'select(type == "object")' "${SCRIPT_CONFIG_PATH}")" || return 1
         case "${option}" in
         --install|--quick|--script-config) migrate_legacy_xray_purge || return 1 ;;
         esac
-        runtime_guard_preflight || return 1
+        if [[ "${_XRAY_REPLACE_NODE}" == 0 && "${option}" != --install ]]; then
+            runtime_guard_preflight || return 1
+        else
+            runtime_guard_assert_current || return 1
+        fi
         ;;
     esac
 
@@ -9454,15 +9543,23 @@ function main() {
         SCRIPT_CONFIG="$(jq '.' "${SCRIPT_CONFIG_PATH}")" || return 1
         cleanup_stale_xray_firewall_rules
         ;;
-    --release-managed-nginx) handler_nginx_stop ;;
+    --release-managed-nginx)
+        handler_nginx_stop || return 1
+        local release_status=0
+        handler_cloudreve_v3 stop || release_status=1
+        handler_cloudreve_v4 stop || release_status=1
+        return "${release_status}"
+        ;;
     --retire-web-stack)
         current_protocol_uses_nginx && return 1
         require_managed_nginx owned || return 1
         handler_disable_cdn_web_stack
         ;;
     --recover-retained-nginx)
-        recover_saved_nginx_state "$1" "$2" || return 1
-        handler_restore_certificate_renewal_hooks
+        local recovery_status=0
+        recover_saved_nginx_state "$1" "$2" || recovery_status=1
+        handler_restore_certificate_renewal_hooks || recovery_status=1
+        return "${recovery_status}"
         ;;
     --recover-runtime) handler_recover_runtime_services "$@" ;; # 按当前运行配置恢复服务
     --deploy-acme-certificate) handler_deploy_acme_certificate "$@" ;;

@@ -26,6 +26,7 @@
   "main": {
     "not_support": "该功能仅适用于当前已安装的 CDN 或 SNI 模式",
     "rollback_fail": "新配置失败后未能完整恢复旧运行状态，请立即检查 Xray 与 Nginx 服务",
+    "missing_runtime_rollback": "安装前已缺少 config.json，无法重新启动原节点。请重试安装。",
     "install_busy": "已有协议安装或重配任务正在运行",
     "service_query_fail": "无法读取服务状态，已取消协议安装。",
     "install_config_changed": "安装期间配置被其他进程修改或已无法核对。为保护现有文件，已停止自动回滚。请核对服务状态和以下恢复副本。",
@@ -333,7 +334,9 @@
       "install_fail": "Xray 安装失败",
       "xray_missing": "安装器已结束，但系统中仍找不到 xray 命令",
       "version_mismatch": "安装器已结束，但实际安装的 Xray 版本与所选版本不一致",
-      "config_commit_fail": "Xray 已安装，但准备好的版本配置未能提交",
+      "missing_runtime": "未找到原节点的 config.json，内核未更换。请从主菜单选择「1. 安装或重装节点」。",
+      "incompatible_runtime": "新内核无法通过现有配置的校验，已停止更新。请查看下方 Xray 错误信息。",
+      "config_commit_fail": "未能完成 Xray 内核切换，版本记录未更新",
       "binary_restore_fail": "无法恢复原 Xray 二进制，恢复数据保留于："
     },
     "multi": {
@@ -578,7 +581,8 @@
     "password": "请输入 password (默认自动生成): ",
     "target": "请输入目标域名 target (默认随机选择): ",
     "only_change_domain": "仅更新域名 [Y/n]: ",
-    "domain": "请输入网站域名 (供 Reality 使用): ",
+    "sni_domain_tip": "请将自己的域名直接解析到本机公网 IP。不要填写第三方网站域名，也不要开启 CDN 代理。",
+    "domain": "请输入 SNI 模式的 REALITY 直连域名：",
     "cdn": "请输入网站域名 (供 CDN 使用): ",
     "cdn_down": "请输入可选的下行 CDN 域名 (留空关闭上下行分离): ",
     "email": "请输入 ACME 账户邮箱: ",

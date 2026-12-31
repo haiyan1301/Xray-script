@@ -254,6 +254,29 @@ bash "$NGINX_PATH" --update --brotli
         self.assertIn("restart nginx", calls)
         self.assertIn("restart xray", calls)
 
+    def test_protocol_install_defers_legacy_unit_xray_restart_until_new_json(self):
+        self.layout()
+        self.unit.write_text(self.unit.read_text().replace("UMask=0007", "UMask=0022"))
+        (self.root / ".xray-script").mkdir()
+        shutil.copy(ROOT / "config.json", self.root / ".xray-script")
+        result = subprocess.run(["bash", "-es"], cwd=self.root, text=True, capture_output=True,
+            env=dict(HOME=str(self.root), PATH=str(self.root / "bin"), ACTIVE="active", FAIL=""), timeout=20,
+            input=r"""
+exec {lock}>"$HOME/.xray-script/config.json.operation.lock"
+flock -n "$lock"
+exec {writes}>>"$HOME/digests"
+export _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="$lock" _XRAY_INSTALL_DIGEST_FD="$writes"
+export _XRAY_INSTALL_EXPECTED_RUNTIME=absent
+digest="$(sha256sum < "$HOME/.xray-script/config.json")"
+export _XRAY_INSTALL_EXPECTED_SCRIPT="${digest%% *}"
+bash service/nginx.sh --service-config
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / "systemctl").read_text()
+        self.assertIn("restart nginx", calls)
+        self.assertNotIn("restart xray", calls)
+        self.assertFalse((self.prefix / ".xray-script-service-pending").exists())
+
     def test_release_errors_have_diagnostics(self):
         (self.root / "releases.json").write_text("[]")
         self.assertIn(self.messages["prebuilt"]["no_release"], self.execute("--install", "--prebuilt", status=1))
