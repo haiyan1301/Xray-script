@@ -44,7 +44,8 @@ function nginx_layout_matches() {
     local conf="${NGINX_CONFIG_DIR:-/usr/local/nginx/conf}" resolved fragment overrides path
     [[ "${conf}" == "${prefix}/conf" && "${unit}" == /etc/systemd/system/nginx.service ]] || return 1
     for path in "${prefix}" "${prefix}/sbin" "${prefix}/sbin/nginx" "${conf}" "${conf}/nginx.conf" \
-        "${conf}/sites-available" "${conf}/sites-enabled" "${conf}/modules-enabled" "${unit}"; do
+        "${conf}/sites-available" "${conf}/sites-enabled" "${conf}/modules-enabled" \
+        "${conf}/conf.d" "${conf}/nginxconfig.io" "${conf}/web" "${conf}/certs" "${unit}"; do
         [[ ! -L "${path}" ]] || return 1
     done
     resolved="$(type -P nginx 2>/dev/null)" || resolved=''

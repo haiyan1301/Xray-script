@@ -89,6 +89,14 @@ for backend in firewalld iptables; do
     [[ "$(firewall_port_policy "$backend" 443 tcp)" == keep ]]
     [[ -z "$(firewall_port_policy "$backend" 443 udp)" ]]
 done
+firewall-cmd() {
+    [[ "$1" == --permanent ]] || return 0
+    echo '  ports: 10-20/udp 80/tcp'
+    echo '  rule family="ipv4" source address="192.0.2.0/24" port port="440-450" protocol="tcp" reject'
+}
+[[ "$(firewall_port_policy firewalld 443 tcp)" == keep ]]
+[[ "$(firewall_port_policy firewalld 20 udp)" == keep ]]
+[[ -z "$(firewall_port_policy firewalld 21 udp)" && -z "$(firewall_port_policy firewalld 443 udp)" ]]
 """)
 
     def test_candidate_listener_conflicts_before_side_effects(self):
@@ -188,7 +196,7 @@ firewall-cmd() {
         --state) echo running ;;
         --list-all) echo 'rule family="ipv4" source address="192.0.2.0/24" service name="https" accept' ;;
         '--permanent --list-all') : ;;
-        '--permanent --query-port=80/tcp') [[ -e "$HOME/open" ]] ;;
+        '--permanent --query-port=80/tcp'|'--query-port=80/tcp') [[ -e "$HOME/open" ]] ;;
         '--permanent --query-port=443/tcp') return 1 ;;
         '--permanent --add-port=80/tcp') touch "$HOME/open" ;;
         '--permanent --remove-port=80/tcp') [[ -z "$fail_remove" ]] && rm "$HOME/open" ;;
@@ -207,6 +215,29 @@ if handler_public_firewall_ports; then exit 1; fi
 fail_remove=1
 if handler_public_firewall_ports; then exit 1; fi
 [[ -e "$HOME/open" && "$(firewall_ledger_features)" == nginx ]]
+""")
+
+    def test_firewalld_purge_keeps_ledger_until_both_layers_are_checked(self):
+        self.shell(r"""
+firewall-cmd() {
+    case "$*" in
+        --state) echo running ;;
+        '--permanent --query-port=443/tcp') return 1 ;;
+        '--query-port=443/tcp') [[ -z "$offline" ]] || return 25; [[ -e "$HOME/live" ]] ;;
+        '--remove-port=443/tcp') rm "$HOME/live" ;;
+        *) echo "$*" >> "$HOME/log"; return 1 ;;
+    esac
+}
+firewall_ledger_add "$(firewall_rule_json nginx firewalld 443 tcp false false)"
+touch "$HOME/live"
+offline=yes
+if firewall_owned_close nginx; then exit 1; fi
+[[ -f "$HOME/live" && "$(firewall_ledger_features)" == nginx ]]
+offline=''
+firewall_owned_close nginx
+[[ ! -f "$HOME/live" && ! -s "$HOME/log" && -z "$(firewall_ledger_features)" ]]
+if firewall_ledger_delta "$SCRIPT_CONFIG" '{"xray":{"firewallRules":{}}}'; then exit 1; fi
+if firewall_rule_fields '{"backend":"ufw","port":443,"protocol":"tcp"}'; then exit 1; fi
 """)
 
     def test_long_nft_chain_does_not_duplicate_existing_rules(self):

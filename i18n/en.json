@@ -24,9 +24,12 @@
     "retry_debug": "First attempt failed, trying again with debug mode..."
   },
   "main": {
+    "missing_runtime_rollback": "The original config.json was already missing. The old node could not be restarted. Retry the installation.",
     "not_support": "This feature is available only when CDN or SNI mode is currently installed",
     "rollback_fail": "The previous runtime could not be fully restored after the new configuration failed; check Xray and Nginx immediately",
     "install_busy": "Another protocol installation or reconfiguration is already running",
+    "service_query_fail": "Protocol installation cancelled. Could not read the state of service",
+    "install_config_changed": "Configuration changed unexpectedly or could not be verified during installation. Automatic rollback stopped to protect existing files. Check service status and the recovery copies below.",
     "certificate_marker_failed": "Could not record ownership of the issued certificate. Its renewal record will be retained for manual review.",
     "old_sites_cleanup_failed": "Some old sites or certificates could not be removed. Check site files, deployed certificates and acme.sh renewal records.",
     "old_firewall_cleanup_failed": "Some old port rules could not be removed. Check the host firewall and recorded ownership.",
@@ -311,7 +314,9 @@
       "version_detect_fail": "Unable to read the Nginx version; the prebuilt binary may be incompatible with this system",
       "path_invalid": "Invalid XHTTP path. Avoid segments starting with a dot and paths blocked by Nginx limit.conf.",
       "in_use": "The active protocol requires Nginx. Switch protocols or remove Xray first.",
+      "cert_in_use": "Removing Nginx would delete a certificate source used by Xray. Move the file and update its configured path first.",
       "purge_firewall": "Nginx was removed. Unreleased ingress rules remain in the firewall ledger.",
+      "purge_web": "Nginx was removed. The associated Cloudreve service could not be stopped. Check Docker.",
       "domain_invalid": "Invalid or too-long domain (must not exceed ${DOMAIN_FILENAME_MAX_LENGTH} characters when used as a filename): ",
       "path_sync_fail": "Failed to synchronize the managed Nginx XHTTP path:",
       "config_invalid": "Nginx configuration validation failed",
@@ -329,7 +334,9 @@
       "install_fail": "Xray installation failed",
       "xray_missing": "The installer finished, but the xray command is still unavailable",
       "version_mismatch": "The installer finished, but the installed Xray version does not match the selected version",
-      "config_commit_fail": "Xray was installed, but the prepared version configuration could not be committed",
+      "missing_runtime": "The previously managed runtime JSON is missing. The core is unchanged. Reinstall the node from the main menu.",
+      "incompatible_runtime": "The new core could not validate the existing configuration. Update stopped. See the Xray error below.",
+      "config_commit_fail": "The Xray core switch failed. The saved version is unchanged.",
       "binary_restore_fail": "The previous Xray binary could not be restored; recovery data was retained at:"
     },
     "multi": {
@@ -574,7 +581,8 @@
     "password": "Enter password (default auto-generated): ",
     "target": "Enter target domain (default random): ",
     "only_change_domain": "Only change domain [Y/n]: ",
-    "domain": "Enter website domain (for Reality): ",
+    "sni_domain_tip": "Point your own domain directly to this server's public IP. Do not use a third-party domain or enable CDN proxying for this domain.",
+    "domain": "Enter the direct REALITY domain for SNI mode: ",
     "cdn": "Enter website domain (for CDN): ",
     "cdn_down": "Enter an optional downlink CDN domain (leave empty to disable splitting): ",
     "email": "Enter ACME account email: ",
@@ -766,7 +774,7 @@
       },
       "reset": {
         "previous_pending": "An unfinished WARP reset transaction was detected; recovering automatically",
-        "registration_delete_warn": "Could not deregister the old WARP device (container not executable or command failed); the old device may remain on Cloudflare",
+        "registration_delete_warn": "No local WARP image is available to deregister the device. Run bash service/docker.sh --build-warp from the installation directory and retry cleanup. Credentials retained in",
         "retire_pending": "WARP device cleanup is pending. Run bash service/docker.sh --retry-warp-retirements from the installation directory. Isolated credentials are in",
         "cleanup_warn": "WARP reset committed, but old transaction artifacts were not fully cleaned up; they will be cleaned on the next reset",
         "rollback_failed": "WARP reset rollback was incomplete; transaction artifacts were retained"
@@ -780,6 +788,7 @@
       "log_driver_unsupported": "WARP container log driver is not json-file; log cleanup skipped",
       "unknown_option": "Unknown option"
     },
+    "cloudreve_volume_unknown": "Stopped removal and kept the volume because ownership could not be verified. Check",
     "cloudreve_v3": {
       "create_dir": "Creating Cloudreve v3 related directories.",
       "start": "Starting Cloudreve v3 service",

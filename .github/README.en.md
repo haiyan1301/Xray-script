@@ -44,7 +44,8 @@
   * Random generation (format: cw-GEMDYgwIV3_g#)
   * Custom input
 * REALITY target selection
-  * Leave the target blank to choose a random entry from `target` in `config.json`. Custom domains go through DNS, TCP 443, TLS 1.3 and X25519 checks. Without a preset `serverNames` list, the domain itself is the only SNI.
+  * SNI mode uses local Nginx. For the first domain, point a hostname you control directly to the server's public IP and turn off CDN proxying. Use a different hostname for the CDN.
+  * In modes with a remote REALITY target, leave it blank to choose a random entry from `target` in `config.json`. Custom domains go through DNS, TCP 443, TLS 1.3 and X25519 checks. Without a preset `serverNames` list, the domain itself is the only SNI.
   * With ML-DSA-65 enabled, the installer connects to the remote `target:443` with each configured SNI. [Xray requires](https://github.com/XTLS/Xray-docs-next/blob/3bb8619a1c4bbd57a9d1f27248f661756231daf1/docs/config/transports/reality.md#L130-L136) the server's certificate chain to total **more than 3500 DER bytes**. To check this value, run `xray tls ping -ip TARGET_IP SNI_NAME` and look under `Pinging with SNI`.
   * The installer also checks the TLS record size required by [the current REALITY implementation](https://github.com/XTLS/REALITY/blob/4bb46b2afd8b4f1f082fbaccae34fd3c7a3f8973/conn.go#L551-L576). Including the 5-byte header, a separate Certificate record needs at least 3544 bytes. A combined handshake record needs at least 3662 bytes with SHA-256 or 3678 with SHA-384.
   * If any SNI falls short, times out or fails certificate verification, installation stops before saving settings. The full SNI list stays intact. SNI mode using local Nginx skips this check.
@@ -82,7 +83,10 @@
    4. WARP proxy mode only supports TCP; UDP traffic (QUIC, games, etc.) is not guaranteed to work.
    5. WARP reserves `127.0.0.1:40001/tcp`. Choose a different TCP inbound port. Blocking takes precedence over overlapping WARP routes regardless of relay mode. WARP and routing changes preserve Xray's running and boot states.
    6. If initial registration times out, the container may still be registering while routing stays off. Check `docker logs --tail 100 xray-script-warp`, then enable WARP again once ready. To cancel or retry an incomplete stop, confirm routing is off and run `bash service/docker.sh --disable-warp` in the installation directory.
+   7. Uninstalling Xray clears custom routing rules and attempts to remove WARP. If Docker is unavailable or container removal or device deregistration fails, credentials are kept for retry. Once Docker is available, run `bash service/docker.sh --purge-warp` in the installation directory. If the local image is missing, run `bash service/docker.sh --build-warp` first. To retry only pending deregistrations, run `bash service/docker.sh --retry-warp-retirements`.
 9. Version v2026.07.28 fixes Nginx CDN path drift, VLESS enc prompts on pure-HY2 multi-node setups, config generation after HY2 certificate failure, ACME email validation, current X25519 output parsing, continuation after service failures, and accidental script self-update downgrades.
+10. Version v2026.12.30 validates and migrates managed WARP and relay outbounds during Xray upgrades. Failed protocol installations restore previous service states and preserve recovery copies if someone edits the configuration. This update also fixes Nginx certificate validation, WARP deregistration retries and firewall cleanup.
+11. Version v2026.12.31 keeps compatible runtime files intact during core-only updates. Reinstalling or reconfiguring a node generates a new runtime from the confirmed settings, even if `/usr/local/etc/xray/config.json` was deleted. Changes made only in the previous runtime file do not carry over.
 
 ## Encrypted mKCP and XDNS
 
@@ -250,7 +254,7 @@ The two newest marked successful backups are retained under `/usr/local/nginx/ba
 
 **Nginx:** `/usr/local/nginx`
 
-**Cloudreve:** `$HOME/.xray-script/cloudreve`
+**Cloudreve:** `$HOME/.xray-script/docker/cloudreve`
 
 **Cloudflare-warp:** `$HOME/.xray-script/docker/cloudflare-warp` (contains WARP device registration credentials; treat as sensitive data when backing up or cleaning up)
 

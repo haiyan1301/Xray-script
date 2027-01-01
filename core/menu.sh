@@ -197,14 +197,7 @@ function menu_cdn_backend() {
 
 function _cron_status_tag() {
     local raw_path="$1"
-    local escaped_path="${raw_path}"
-    local cron_path=''
     local current_crontab=''
-
-    if [[ "${escaped_path}" =~ [[:space:]\'\"\\\&\|\;\<\>\(\)\$\`\*?\[\]#~=%] ]]; then
-        printf -v escaped_path '%q' "${raw_path}"
-    fi
-    cron_path="${escaped_path//%/\\%}"
     if cmd_exists crontab; then
         current_crontab="$(LC_ALL=C crontab -l 2>/dev/null || true)"
     fi
@@ -212,9 +205,8 @@ function _cron_status_tag() {
     while IFS= read -r line; do
         if [[ "${raw_path}" == */service/nginx.sh ]]; then
             is_managed_nginx_cron_line "${line}" "${raw_path}" || continue
-        elif [[ "${line}" != *"${raw_path}"* && "${line}" != *"${escaped_path}"* &&
-            "${line}" != *"${cron_path}"* ]]; then
-            continue
+        else
+            is_managed_geodata_cron_line "${line}" "${raw_path}" || continue
         fi
         active=1
         break

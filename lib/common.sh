@@ -293,6 +293,7 @@ function backup_config() {
 function write_config() {
     local content="$1"
     local target="$2"
+    [[ ! -L "${target}" && ( ! -e "${target}" || -f "${target}" ) ]] || return 1
     # 防止写入空内容导致配置文件损坏
     if [[ -z "${content}" ]] || ! printf '%s\n' "${content}" |
         jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
@@ -305,7 +306,9 @@ function write_config() {
         rm -f -- "${temp_file}"
         return 1
     fi
-    if ! chmod 600 "${temp_file}"; then
+    # Report a failed flush before publishing the new state. A caller rolling
+    # back a site or backend on failure must still see the previous JSON.
+    if ! chmod 600 "${temp_file}" || ! sync "${temp_file}"; then
         rm -f -- "${temp_file}"
         return 1
     fi
@@ -314,14 +317,14 @@ function write_config() {
         rm -f -- "${temp_file}"
         return 1
     fi
-    if ! mv -f -- "${temp_file}" "${target}"; then
+    if ! mv -fT -- "${temp_file}" "${target}"; then
         rm -f -- "${temp_file}"
         return 1
     fi
-    if [[ "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 && "${target}" == "${SCRIPT_CONFIG_PATH:-}" ]]; then
-        runtime_guard_refresh_script_digest || return 1
+    if [[ "${target}" == "${SCRIPT_CONFIG_PATH:-}" &&
+        ( "${_XRAY_RUNTIME_GUARD_ARMED:-0}" == 1 || -n "${_XRAY_INSTALL_DIGEST_FD:-}" ) ]]; then
+        runtime_guard_refresh_script_digest "${content}" || return 1
     fi
-    sync
 }
 
 # =============================================================================
@@ -384,4 +387,16 @@ function is_managed_nginx_cron_line() {
     printf -v escaped '%q' "${path}"
     [[ "${command}" == "${path} --update" || "${command}" == "${escaped} --update" ||
         "${command}" == "${escaped//%/\\%} --update" ]]
+}
+
+# Accept both the original executable job and the Bash form. Leave mentions
+# in comments, backups and independently scheduled commands untouched.
+function is_managed_geodata_cron_line() {
+    local line="$1" path="$2" escaped command
+    [[ "${line}" == "30 6 * * * "* ]] || return 1
+    command="${line#'30 6 * * * '}"
+    command="${command#bash }"
+    command="${command%' >/dev/null 2>&1'}"
+    printf -v escaped '%q' "${path}"
+    [[ "${command}" == "${path}" || "${command}" == "${escaped}" || "${command}" == "${escaped//%/\\%}" ]]
 }

@@ -54,7 +54,13 @@ _FW_IPV6=''
 function firewall_rule_fields() {
     local parsed
 
-    parsed="$(echo "$1" | jq -er '[.backend, .port, .protocol, .ipv4, .ipv6] | @tsv')" || return 1
+    parsed="$(jq -er '
+        select((.backend | IN("ufw","firewalld","iptables")) and
+            (.port | type == "number" and floor == . and . >= 1 and . <= 65535) and
+            (.protocol | IN("tcp","udp")) and
+            (.ipv4 | type == "boolean") and (.ipv6 | type == "boolean")) |
+        [.backend, .port, .protocol, .ipv4, .ipv6] | @tsv
+    ' <<<"$1")" || return 1
     IFS=$'\t' read -r _FW_BACKEND _FW_PORT _FW_PROTOCOL _FW_IPV4 _FW_IPV6 <<<"${parsed}"
 }
 
@@ -112,7 +118,9 @@ function firewall_detect_backend() {
 # 返回值: 0-成功 1-jq 失败
 # =============================================================================
 function firewall_ledger_features() {
-    echo "${SCRIPT_CONFIG}" | jq -r '[.xray.firewallRules[]?.feature // empty] | unique[]'
+    jq -r '(.xray.firewallRules // []) |
+        if type == "array" and all(.[]; .feature | type == "string" and length > 0)
+        then map(.feature) | unique[] else error("invalid firewall ledger") end' <<<"${SCRIPT_CONFIG}"
 }
 
 # =============================================================================
@@ -199,20 +207,47 @@ function firewall_ledger_drop() {
 # 参数:
 #   $1: previous 配置 JSON
 #   $2: candidate 配置 JSON
-# 输出: 单行 JSON 数组（解析失败时输出 []）
-# 返回值: 总是 0
+# 输出: JSON 数组
+# 返回值: 无法核实新旧账本时返回失败，保留快照与当前记录。
 # =============================================================================
 function firewall_ledger_delta() {
     # 后端规则没有 feature 字段。切换协议仅变更归属时，回滚不能撤销原有的放行。
     jq -n \
         --argjson previous "$1" \
         --argjson candidate "$2" '
-        [($candidate.xray.firewallRules // [])[] as $rule |
-            select(any(($previous.xray.firewallRules // [])[]?;
+        def rules:
+            (.xray.firewallRules // []) |
+            if type == "array" then . else error("invalid firewall ledger") end;
+        ($previous | rules) as $old |
+        [($candidate | rules)[] as $rule |
+            select(any($old[];
                 .backend == $rule.backend and
                 .port == $rule.port and .protocol == $rule.protocol
             ) | not) | $rule]
-    ' 2>/dev/null || echo '[]'
+    '
+}
+
+# Permanent and runtime firewalld settings may diverge. A missing permanent
+# rule alone is not proof that a live listener has been closed.
+function firewalld_owned_port_state() {
+    local port="$1" protocol="$2" code
+    _FW_LIVE=0
+    _FW_PERMANENT=0
+    command -v firewall-cmd &>/dev/null || return 1
+    [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == running ]] || return 1
+    if firewall-cmd --permanent --query-port="${port}/${protocol}" >/dev/null 2>&1; then
+        _FW_PERMANENT=1
+    else
+        code=$?
+        [[ "${code}" == 1 ]] || return 1
+    fi
+    if firewall-cmd --query-port="${port}/${protocol}" >/dev/null 2>&1; then
+        _FW_LIVE=1
+    else
+        code=$?
+        [[ "${code}" == 1 ]] || return 1
+    fi
+    return 0
 }
 
 # =============================================================================
@@ -243,15 +278,8 @@ function firewall_rule_exists() {
         grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)" <<<"${status}"
         ;;
     firewalld)
-        command -v firewall-cmd &>/dev/null || return 2
-        [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 2
-        if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
-            return 0
-        else
-            status=$?
-            [[ "${status}" -eq 1 ]] && return 1
-            return 2
-        fi
+        firewalld_owned_port_state "${port}" "${protocol}" || return 2
+        [[ "${_FW_PERMANENT}" == 1 || "${_FW_LIVE}" == 1 ]]
         ;;
     iptables)
         if [[ "${ipv4}" == 'true' ]]; then
@@ -289,7 +317,7 @@ function firewall_rule_remove_fields() {
     local protocol="$3"
     local ipv4="$4"
     local ipv6="$5"
-    local status='' query_status=0
+    local status=''
 
     case "${backend}" in
     ufw)
@@ -300,14 +328,12 @@ function firewall_rule_remove_fields() {
         fi
         ;;
     firewalld)
-        command -v firewall-cmd &>/dev/null || return 1
-        [[ "$(LC_ALL=C firewall-cmd --state 2>/dev/null)" == 'running' ]] || return 1
-        if firewall-cmd --permanent --query-port="${port}"/"${protocol}" >/dev/null 2>&1; then
-            firewall-cmd --remove-port="${port}"/"${protocol}" >/dev/null 2>&1 &&
-                firewall-cmd --permanent --remove-port="${port}"/"${protocol}" >/dev/null 2>&1
-        else
-            query_status=$?
-            [[ "${query_status}" -eq 1 ]] || return 1
+        firewalld_owned_port_state "${port}" "${protocol}" || return 1
+        if [[ "${_FW_LIVE}" == 1 ]]; then
+            firewall-cmd --remove-port="${port}/${protocol}" >/dev/null 2>&1 || return 1
+        fi
+        if [[ "${_FW_PERMANENT}" == 1 ]]; then
+            firewall-cmd --permanent --remove-port="${port}/${protocol}" >/dev/null 2>&1 || return 1
         fi
         ;;
     iptables)
@@ -464,10 +490,24 @@ function firewall_port_policy() {
         status="$(LC_ALL=C firewall-cmd --list-all 2>/dev/null)" || return 1
         permanent="$(LC_ALL=C firewall-cmd --permanent --list-all 2>/dev/null)" || return 1
         status+=$'\n'"${permanent}"
-        if grep -Eq "(^|[[:space:]])${port}/${protocol}([[:space:]]|$)|port=\"${port}\" protocol=\"${protocol}\"" <<<"${status}" ||
-            { [[ -n "${service}" ]] && grep -Eq "(^|[[:space:]])${service}([[:space:]]|$)|service name=\"${service}\"" <<<"${status}"; }; then
-            echo keep
-        fi
+        awk -v p="${port}" -v proto="${protocol}" -v service="${service}" '
+            function covers(spec, parts, n) {
+                if (spec !~ /^[0-9]+(-[0-9]+)?$/) return 0
+                n = split(spec, parts, "-")
+                return parts[1]+0 <= p && p <= parts[n]+0
+            }
+            {
+                for (i=1; i<=NF; i++) {
+                    if (service && ($i == service || ($i == "service" &&
+                        $(i+1) == "name=\"" service "\""))) { print "keep"; exit }
+                    split($i, fields, "/")
+                    if (fields[2] == proto && covers(fields[1])) { print "keep"; exit }
+                    if ($i == "port" && $(i+1) ~ /^port="/ && $(i+2) == "protocol=\"" proto "\"") {
+                        split($(i+1), value, "\"")
+                        if (covers(value[2])) { print "keep"; exit }
+                    }
+                }
+            }' <<<"${status}"
         ;;
     iptables)
         for command_name in iptables ip6tables; do

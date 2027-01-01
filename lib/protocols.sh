@@ -289,7 +289,7 @@ declare -A FIELD_HOOK=(
 
 # 提问前额外打印的提示（i18n 键去掉 read. 前缀）
 declare -A FIELD_TIP=(
-    [short]=short_id_tip [xhttp-mode]=xhttp_mode_tip
+    [domain]=sni_domain_tip [short]=short_id_tip [xhttp-mode]=xhttp_mode_tip
 )
 
 # =============================================================================

@@ -64,6 +64,7 @@ function forward_state_drop() {
             return 0
         fi
         rm -f -- "${FORWARD_STATE_FILE}.tmp"
+        return 1
     else
         rm -f -- "${FORWARD_STATE_FILE}"
     fi
@@ -85,6 +86,7 @@ function nft_state_drop() {
             return 0
         fi
         rm -f -- "${NFT_STATE_FILE}.tmp"
+        return 1
     else
         rm -f -- "${NFT_STATE_FILE}"
     fi
@@ -118,11 +120,14 @@ function nft_list_drop_forward_chains() {
 }
 
 function add_firewalld_forward_rules() {
-    local lan_zone='' old_tun_zone='' query_status=0
+    local lan_zone='' old_tun_zone='' query_status=0 failed=0
     local key value prev_zone='' prev_tun='' prev_old_zone='' prev_tun_added='0' prev_forward_added='0'
     local write_tun_added='0' write_forward_added='0' write_prev_zone=''
 
     firewalld_is_running || return 0
+    if [[ -f "${FIREWALLD_STATE_FILE}" ]]; then
+        previous_firewalld_state="$(cat -- "${FIREWALLD_STATE_FILE}")" || return 1
+    fi
     lan_zone="$(LC_ALL=C firewall-cmd --get-zone-of-interface="${LAN_INTERFACE}" 2>/dev/null || true)"
     if [[ -z "${lan_zone}" || "${lan_zone}" == "no zone" ]]; then
         lan_zone="$(LC_ALL=C firewall-cmd --get-default-zone 2>/dev/null || true)"
@@ -147,9 +152,13 @@ function add_firewalld_forward_rules() {
         query_status=$?
         # 退出码 1 表示该区域尚未开启区域内转发；其它非零值可能代表旧版 firewalld 不支持 --add-forward。
         if [[ "${query_status}" -eq 1 ]]; then
-            firewall-cmd --zone="${lan_zone}" --add-forward >/dev/null
-            firewalld_zone="${lan_zone}"
-            firewalld_forward_added=1
+            if firewall-cmd --zone="${lan_zone}" --add-forward >/dev/null; then
+                firewalld_zone="${lan_zone}"
+                firewalld_forward_added=1
+            else
+                # Record any interface change even if enabling forwarding failed.
+                failed=1
+            fi
         fi
     fi
 
@@ -179,8 +188,9 @@ function add_firewalld_forward_rules() {
             printf 'prev_tun_zone=%s\n' "${write_prev_zone}"
             printf 'tun_added=%s\n' "${write_tun_added}"
             printf 'forward_added=%s\n' "${write_forward_added}"
-        } >"${FIREWALLD_STATE_FILE}" 2>/dev/null || true
+        } >"${FIREWALLD_STATE_FILE}.tmp" && mv -fT -- "${FIREWALLD_STATE_FILE}.tmp" "${FIREWALLD_STATE_FILE}" || return 1
     fi
+    return "${failed}"
 }
 
 function remove_firewalld_forward_rules() {
@@ -197,29 +207,39 @@ function remove_firewalld_forward_rules() {
         esac
     done <"${FIREWALLD_STATE_FILE}"
 
-    if firewalld_is_running && [[ -n "${zone}" ]]; then
-        if [[ -n "${prev_tun_zone}" && -n "${tun}" ]]; then
-            firewall-cmd --zone="${prev_tun_zone}" --change-interface="${tun}" >/dev/null 2>&1 || true
-        elif [[ "${tun_added}" == '1' && -n "${tun}" ]]; then
-            firewall-cmd --zone="${zone}" --remove-interface="${tun}" >/dev/null 2>&1 || true
-        fi
-        if [[ "${forward_added}" == '1' ]]; then
-            firewall-cmd --zone="${zone}" --remove-forward >/dev/null 2>&1 || true
+    firewalld_is_running && [[ -n "${zone}" ]] || return 1
+    if [[ -n "${tun}" && ( -n "${prev_tun_zone}" || "${tun_added}" == 1 ) ]]; then
+        if firewall-cmd --zone="${zone}" --query-interface="${tun}" >/dev/null 2>&1; then
+            if [[ -n "${prev_tun_zone}" ]]; then
+                firewall-cmd --zone="${prev_tun_zone}" --change-interface="${tun}" >/dev/null || return 1
+            else
+                firewall-cmd --zone="${zone}" --remove-interface="${tun}" >/dev/null || return 1
+            fi
+        else
+            [[ "$?" == 1 ]] || return 1
         fi
     fi
-    rm -f -- "${FIREWALLD_STATE_FILE}" 2>/dev/null || true
+    if [[ "${forward_added}" == 1 ]]; then
+        if firewall-cmd --zone="${zone}" --query-forward >/dev/null 2>&1; then
+            firewall-cmd --zone="${zone}" --remove-forward >/dev/null || return 1
+        else
+            [[ "$?" == 1 ]] || return 1
+        fi
+    fi
+    rm -f -- "${FIREWALLD_STATE_FILE}"
 }
 
 function add_nft_forward_rules() {
     local skip_ip_filter="$1" skip_firewalld="$2"
-    local family table chain chain_dump output handle entry
+    local family table chain chain_dump output handle entry chains
     local -a recorded=()
 
     command -v nft >/dev/null 2>&1 || return 0
 
+    chains="$(nft_list_drop_forward_chains "${skip_ip_filter}" "${skip_firewalld}")" || return 1
     while read -r family table chain; do
         [[ -n "${family}" && -n "${table}" && -n "${chain}" ]] || continue
-        chain_dump="$(nft -a list chain "${family}" "${table}" "${chain}" 2>/dev/null || true)"
+        chain_dump="$(nft -a list chain "${family}" "${table}" "${chain}")" || return 1
         if ! grep -F "iifname \"${LAN_INTERFACE}\" oifname \"${TUN_NAME}\"" <<<"${chain_dump}" |
             grep -F 'comment "xray-lan"' >/dev/null; then
             output="$(nft --echo --handle insert rule "${family}" "${table}" "${chain}" \
@@ -242,32 +262,24 @@ function add_nft_forward_rules() {
                 recorded+=("${entry}")
             fi
         fi
-    done < <(nft_list_drop_forward_chains "${skip_ip_filter}" "${skip_firewalld}")
+    done <<<"${chains}"
 
     if ((${#recorded[@]})); then
-        printf '%s\n' "${recorded[@]}" >>"${NFT_STATE_FILE}" 2>/dev/null || true
+        printf '%s\n' "${recorded[@]}" >>"${NFT_STATE_FILE}" || return 1
     fi
 }
 
 function remove_nft_forward_rules() {
-    local family table chain handle
+    local family table chain handle rules failed=0
 
-    if [[ -r "${NFT_STATE_FILE}" ]]; then
-        if command -v nft >/dev/null 2>&1; then
-            while read -r family table chain handle; do
-                [[ -n "${family}" && -n "${table}" && -n "${chain}" && "${handle}" =~ ^[0-9]+$ ]] || continue
-                nft delete rule "${family}" "${table}" "${chain}" handle "${handle}" 2>/dev/null || true
-            done <"${NFT_STATE_FILE}"
-        fi
-        rm -f -- "${NFT_STATE_FILE}" 2>/dev/null || true
+    if ! command -v nft >/dev/null 2>&1; then
+        [[ ! -s "${NFT_STATE_FILE}" ]]
+        return $?
     fi
-
-    # 兜底：/run 重启后丢失记录时，按注释扫描并清理残留的 xray-lan nftables 转发规则。
-    command -v nft >/dev/null 2>&1 || return 0
-    while read -r family table chain handle; do
-        [[ -n "${family}" && -n "${table}" && -n "${chain}" && "${handle}" =~ ^[0-9]+$ ]] || continue
-        nft delete rule "${family}" "${table}" "${chain}" handle "${handle}" 2>/dev/null || true
-    done < <(nft -a list ruleset 2>/dev/null | awk '
+    [[ "${MODE}" == gateway || -s "${NFT_STATE_FILE}" ]] || return 0
+    # Handles can be reused after a ruleset reload. Resolve the script's
+    # marked forwarding rules again before deleting anything.
+    rules="$(nft -a list ruleset | awk '
         /^table[[:space:]]+/ {
             family = $2
             table = $3
@@ -280,16 +292,21 @@ function remove_nft_forward_rules() {
             sub(/\{.*/, "", chain)
             next
         }
-        /comment "xray-lan"/ && /# handle [0-9]+$/ {
-            if (family != "" && table != "" && chain != "") {
+        /iifname / && /oifname / && /comment "xray-lan"/ && /# handle [0-9]+$/ {
+            if ((family == "ip" || family == "inet") && table != "" && chain != "") {
                 print family, table, chain, $NF
             }
         }
-    ')
+    ')" || return 1
+    while read -r family table chain handle; do
+        [[ -n "${family}" && -n "${table}" && -n "${chain}" && "${handle}" =~ ^[0-9]+$ ]] || continue
+        nft delete rule "${family}" "${table}" "${chain}" handle "${handle}" || failed=1
+    done <<<"${rules}"
+    [[ "${failed}" == 0 ]] || return 1
+    rm -f -- "${NFT_STATE_FILE}"
 }
 
 function add_forward_rules() {
-    local -a recorded=()
     local has_iptables=0 has_firewalld=0 has_nft=0
 
     [[ "${MODE}" == "gateway" ]] || return 0
@@ -306,20 +323,21 @@ function add_forward_rules() {
 
     if [[ "${has_iptables}" -eq 1 ]]; then
         forward_rule_specs
-        if ! iptables -C FORWARD "${FORWARD_SPEC_LAN_TO_TUN[@]}" 2>/dev/null; then
+        if iptables -C FORWARD "${FORWARD_SPEC_LAN_TO_TUN[@]}" 2>/dev/null; then
+            :
+        else
+            [[ "$?" == 1 ]] || return 1
             iptables -I FORWARD 1 "${FORWARD_SPEC_LAN_TO_TUN[@]}"
             forward_lan_to_tun_added=1
-            recorded+=("${FORWARD_SPEC_LAN_TO_TUN[*]}")
+            printf '%s\n' "${FORWARD_SPEC_LAN_TO_TUN[*]}" >>"${FORWARD_STATE_FILE}" || return 1
         fi
-        if ! iptables -C FORWARD "${FORWARD_SPEC_TUN_TO_LAN[@]}" 2>/dev/null; then
+        if iptables -C FORWARD "${FORWARD_SPEC_TUN_TO_LAN[@]}" 2>/dev/null; then
+            :
+        else
+            [[ "$?" == 1 ]] || return 1
             iptables -I FORWARD 1 "${FORWARD_SPEC_TUN_TO_LAN[@]}"
             forward_tun_to_lan_added=1
-            recorded+=("${FORWARD_SPEC_TUN_TO_LAN[*]}")
-        fi
-        if ((${#recorded[@]})); then
-            # 记录本次实际插入的规则，供 stop/回滚按原样精确删除；写失败不影响放行，
-            # 回收时退化为下面的注释匹配兜底。
-            printf '%s\n' "${recorded[@]}" >>"${FORWARD_STATE_FILE}" 2>/dev/null || true
+            printf '%s\n' "${FORWARD_SPEC_TUN_TO_LAN[*]}" >>"${FORWARD_STATE_FILE}" || return 1
         fi
     fi
 
@@ -333,37 +351,30 @@ function add_forward_rules() {
 }
 
 function remove_forward_rules() {
-    local line
-    local -a spec=()
-
-    # 无论当前 site.json 的 MODE/LAN_INTERFACE 是否被切换，都先按状态账本清理历史规则。
+    local line failed=0
+    local -a spec=() records=()
     if [[ -r "${FORWARD_STATE_FILE}" ]]; then
-        if command -v iptables >/dev/null 2>&1; then
-            while IFS= read -r line; do
-                [[ -n "${line}" ]] || continue
-                spec=()
-                read -r -a spec <<<"${line}"
-                ((${#spec[@]})) || continue
-                iptables -C FORWARD "${spec[@]}" 2>/dev/null &&
-                    iptables -D FORWARD "${spec[@]}" 2>/dev/null || true
-            done <"${FORWARD_STATE_FILE}"
-        fi
-        rm -f -- "${FORWARD_STATE_FILE}" 2>/dev/null || true
+        mapfile -t records <"${FORWARD_STATE_FILE}" || return 1
+    elif [[ "${MODE}" == gateway && -n "${LAN_INTERFACE}" ]] && command -v iptables >/dev/null; then
+        # /run may have been cleared. Match only the two marked rules.
+        forward_rule_specs
+        records=("${FORWARD_SPEC_LAN_TO_TUN[*]}" "${FORWARD_SPEC_TUN_TO_LAN[*]}")
     fi
-
-    remove_firewalld_forward_rules
-    remove_nft_forward_rules
-
-    [[ "${MODE}" == "gateway" && -n "${LAN_INTERFACE}" ]] || return 0
-    command -v iptables >/dev/null 2>&1 || return 0
-
-    # 兜底：/run 是 tmpfs，重启后没有记录，按注释匹配回收残留规则。
-    while iptables -C FORWARD -i "${LAN_INTERFACE}" -o "${TUN_NAME}" -m comment --comment xray-lan -j ACCEPT 2>/dev/null; do
-        iptables -D FORWARD -i "${LAN_INTERFACE}" -o "${TUN_NAME}" -m comment --comment xray-lan -j ACCEPT || break
+    for line in "${records[@]}"; do
+        [[ -n "${line}" ]] || continue
+        read -r -a spec <<<"${line}"
+        if iptables -C FORWARD "${spec[@]}" 2>/dev/null; then
+            iptables -D FORWARD "${spec[@]}" || failed=1
+        elif [[ "$?" != 1 ]] || ! iptables -S FORWARD >/dev/null 2>&1; then
+            failed=1
+        fi
     done
-    while iptables -C FORWARD -i "${TUN_NAME}" -o "${LAN_INTERFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment xray-lan -j ACCEPT 2>/dev/null; do
-        iptables -D FORWARD -i "${TUN_NAME}" -o "${LAN_INTERFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment xray-lan -j ACCEPT || break
-    done
+    if [[ "${failed}" == 0 ]]; then
+        rm -f -- "${FORWARD_STATE_FILE}" || failed=1
+    fi
+    remove_firewalld_forward_rules || failed=1
+    remove_nft_forward_rules || failed=1
+    return "${failed}"
 }
 
 # Match the complete device token on every route. A substring check for
@@ -431,6 +442,7 @@ function start_network() (
     local forward_lan_to_tun_added=0
     local forward_tun_to_lan_added=0
     local firewalld_zone=''
+    local previous_firewalld_state=''
     local firewalld_prev_tun_zone=''
     local firewalld_tun_added=0
     local firewalld_forward_added=0
@@ -443,7 +455,7 @@ function start_network() (
 
     function rollback_network_start() {
         local cidr entry family table chain handle
-        local status=0
+        local status=0 fw_failed=0 sysctl_failed=0
         local -a route_spec=()
 
         # Undo only routes created by this attempt and restore routes removed
@@ -464,45 +476,56 @@ function start_network() (
         if [[ "${forward_lan_to_tun_added}" -eq 1 || "${forward_tun_to_lan_added}" -eq 1 ]]; then
             forward_rule_specs
             if [[ "${forward_lan_to_tun_added}" -eq 1 ]]; then
-                iptables -D FORWARD "${FORWARD_SPEC_LAN_TO_TUN[@]}" || status=1
-                forward_state_drop "${FORWARD_SPEC_LAN_TO_TUN[*]}"
+                iptables -D FORWARD "${FORWARD_SPEC_LAN_TO_TUN[@]}" &&
+                    forward_state_drop "${FORWARD_SPEC_LAN_TO_TUN[*]}" || status=1
             fi
             if [[ "${forward_tun_to_lan_added}" -eq 1 ]]; then
-                iptables -D FORWARD "${FORWARD_SPEC_TUN_TO_LAN[@]}" || status=1
-                forward_state_drop "${FORWARD_SPEC_TUN_TO_LAN[*]}"
+                iptables -D FORWARD "${FORWARD_SPEC_TUN_TO_LAN[@]}" &&
+                    forward_state_drop "${FORWARD_SPEC_TUN_TO_LAN[*]}" || status=1
             fi
         fi
         if [[ "${firewalld_tun_added}" -eq 1 || "${firewalld_forward_added}" -eq 1 || -n "${firewalld_prev_tun_zone}" ]]; then
             if firewalld_is_running && [[ -n "${firewalld_zone}" ]]; then
                 if [[ -n "${firewalld_prev_tun_zone}" ]]; then
-                    firewall-cmd --zone="${firewalld_prev_tun_zone}" --change-interface="${TUN_NAME}" >/dev/null 2>&1 || status=1
+                    firewall-cmd --zone="${firewalld_prev_tun_zone}" --change-interface="${TUN_NAME}" >/dev/null 2>&1 || fw_failed=1
                 elif [[ "${firewalld_tun_added}" -eq 1 ]]; then
-                    firewall-cmd --zone="${firewalld_zone}" --remove-interface="${TUN_NAME}" >/dev/null 2>&1 || status=1
+                    firewall-cmd --zone="${firewalld_zone}" --remove-interface="${TUN_NAME}" >/dev/null 2>&1 || fw_failed=1
                 fi
                 if [[ "${firewalld_forward_added}" -eq 1 ]]; then
-                    firewall-cmd --zone="${firewalld_zone}" --remove-forward >/dev/null 2>&1 || status=1
+                    firewall-cmd --zone="${firewalld_zone}" --remove-forward >/dev/null 2>&1 || fw_failed=1
                 fi
+            else
+                fw_failed=1
             fi
-            rm -f -- "${FIREWALLD_STATE_FILE}" || status=1
+            if ((fw_failed)); then
+                status=1
+            elif [[ -n "${previous_firewalld_state}" ]]; then
+                printf '%s\n' "${previous_firewalld_state}" >"${FIREWALLD_STATE_FILE}.tmp" &&
+                    mv -fT -- "${FIREWALLD_STATE_FILE}.tmp" "${FIREWALLD_STATE_FILE}" || status=1
+            else
+                rm -f -- "${FIREWALLD_STATE_FILE}" || status=1
+            fi
         fi
         for entry in ${added_nft_handles[@]+"${added_nft_handles[@]}"}; do
             read -r family table chain handle <<<"${entry}"
             if [[ -n "${family}" && -n "${table}" && -n "${chain}" && "${handle}" =~ ^[0-9]+$ ]]; then
-                nft delete rule "${family}" "${table}" "${chain}" handle "${handle}" 2>/dev/null || status=1
-                nft_state_drop "${entry}"
+                nft delete rule "${family}" "${table}" "${chain}" handle "${handle}" 2>/dev/null &&
+                    nft_state_drop "${entry}" || status=1
             fi
         done
         if [[ "${gateway_sysctl_captured}" -eq 1 ]]; then
-            sysctl -q -w "net.ipv4.ip_forward=${old_ip_forward}" || status=1
-            sysctl -q -w "net.ipv4.conf.all.rp_filter=${old_rp_filter}" || status=1
+            sysctl -q -w "net.ipv4.ip_forward=${old_ip_forward}" || sysctl_failed=1
+            sysctl -q -w "net.ipv4.conf.all.rp_filter=${old_rp_filter}" || sysctl_failed=1
             if [[ "${old_tun_rp_filter}" == '1' && -e "/proc/sys/net/ipv4/conf/${TUN_NAME}/rp_filter" ]]; then
-                sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=${old_tun_rp_filter}" || status=1
+                sysctl -q -w "net.ipv4.conf.${tun_sysctl}.rp_filter=${old_tun_rp_filter}" || sysctl_failed=1
             fi
             if [[ "${old_lan_rp_filter}" == '1' && -n "${lan_sysctl}" && -e "/proc/sys/net/ipv4/conf/${LAN_INTERFACE}/rp_filter" ]]; then
-                sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=${old_lan_rp_filter}" || status=1
+                sysctl -q -w "net.ipv4.conf.${lan_sysctl}.rp_filter=${old_lan_rp_filter}" || sysctl_failed=1
             fi
         fi
-        if [[ "${gateway_state_created}" -eq 1 ]]; then
+        if ((sysctl_failed)); then
+            status=1
+        elif [[ "${gateway_state_created}" -eq 1 ]]; then
             rm -f -- "${STATE_FILE}" || status=1
         fi
         return "${status}"
@@ -569,8 +592,13 @@ function start_network() (
         fi
         existing="$(ip -4 route show exact "${cidr}")" || return 1
         if [[ -z "${existing}" ]]; then
-            ip -4 route replace "${cidr}" dev "${TUN_NAME}" metric 5
+            # A route can appear after the overlap checks. Never overwrite
+            # or record another interface's route as our own.
+            ip -4 route add "${cidr}" dev "${TUN_NAME}" metric 5 || return 1
             added_routes+=("${cidr}")
+        elif ! route_uses_tun "${existing}"; then
+            echo "Refusing to replace existing route: ${existing}" >&2
+            return 1
         fi
         printf '%s\n' "${cidr}" >>"${route_state_temp}"
     done
@@ -624,7 +652,7 @@ function stop_network() {
     local cleanup_status=0
     local -a remaining_routes=()
     local -a routes_to_remove=()
-    remove_forward_rules
+    remove_forward_rules || cleanup_status=1
     if [[ -r "${ROUTE_STATE_FILE}" ]]; then
         mapfile -t routes_to_remove <"${ROUTE_STATE_FILE}"
     elif ((${#REMOTE_CIDRS[@]})); then

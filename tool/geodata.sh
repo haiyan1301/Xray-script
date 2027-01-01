@@ -5,6 +5,12 @@ set -Eeuo pipefail
 XRAY_DIR="${XRAY_DIR_OVERRIDE:-/usr/local/share/xray}"
 
 SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_PATH:-${HOME}/.xray-script/config.json}"
+# Cron must not restart Xray in the middle of install, purge or rollback.
+# A manual tool-only installation without a script state keeps its own lock.
+if [[ -f "${SCRIPT_CONFIG_PATH}" ]]; then
+    source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/runtime-guard.sh"
+    runtime_guard_acquire_lock
+fi
 GITHUB_PROXY_PREFIX=''
 if [[ -z "${GEOIP_URL_OVERRIDE:-}" && -z "${GEOSITE_URL_OVERRIDE:-}" &&
     -f "${SCRIPT_CONFIG_PATH}" ]] && command -v jq >/dev/null 2>&1; then
@@ -53,6 +59,12 @@ if ! flock -n "${geodata_lock_fd}"; then
     echo "Another GeoData update is in progress." >&2
     exit 1
 fi
+for target in "${XRAY_DIR}/geoip.dat" "${XRAY_DIR}/geosite.dat"; do
+    if [[ -L "${target}" || ( -e "${target}" && ! -f "${target}" ) ]]; then
+        printf 'Refusing to replace non-regular GeoData path %s\n' "${target}" >&2
+        exit 1
+    fi
+done
 temp_dir="$(mktemp -d "${XRAY_DIR}/.geodata.XXXXXX")"
 geoip_existed=0
 geosite_existed=0
@@ -63,12 +75,12 @@ xray_was_active=0
 function restore_geodata() {
     local restore_status=0
     if [[ "${geoip_existed}" -eq 1 ]]; then
-        cp -p -- "${temp_dir}/geoip.dat.old" "${XRAY_DIR}/geoip.dat" || restore_status=1
+        cp -p --remove-destination -T -- "${temp_dir}/geoip.dat.old" "${XRAY_DIR}/geoip.dat" || restore_status=1
     else
         rm -f -- "${XRAY_DIR}/geoip.dat" || restore_status=1
     fi
     if [[ "${geosite_existed}" -eq 1 ]]; then
-        cp -p -- "${temp_dir}/geosite.dat.old" "${XRAY_DIR}/geosite.dat" || restore_status=1
+        cp -p --remove-destination -T -- "${temp_dir}/geosite.dat.old" "${XRAY_DIR}/geosite.dat" || restore_status=1
     else
         rm -f -- "${XRAY_DIR}/geosite.dat" || restore_status=1
     fi
@@ -118,8 +130,8 @@ fi
 systemctl -q is-active xray && xray_was_active=1 || true
 
 replacement_started=1
-mv -f -- "${temp_dir}/geoip.dat.new" "${XRAY_DIR}/geoip.dat"
-mv -f -- "${temp_dir}/geosite.dat.new" "${XRAY_DIR}/geosite.dat"
+mv -fT -- "${temp_dir}/geoip.dat.new" "${XRAY_DIR}/geoip.dat"
+mv -fT -- "${temp_dir}/geosite.dat.new" "${XRAY_DIR}/geosite.dat"
 if [[ "${xray_was_active}" -eq 1 ]]; then
     systemctl restart xray
     systemctl -q is-active xray

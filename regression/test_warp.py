@@ -74,7 +74,8 @@ docker() {
         inspect) [[ "$failure" != inspect && "${!#}" == "$WARP_NAME" && -e "$HOME/live" ]] && echo running ;;
         container) if [[ -e "$HOME/live" ]]; then echo "$WARP_NAME"; fi ;;
         rm) [[ "$failure" != rm ]] || return 1; [[ "$failure" == lingering ]] || rm "$HOME/live" ;;
-        image) [[ "$2" == ls ]] ;;
+        image) if [[ "$2" == ls ]]; then echo "$WARP_IMAGE"; fi ;;
+        run) [[ "$*" == *"registration delete"* ]] ;;
         *) return 1 ;;
     esac
 }
@@ -87,6 +88,62 @@ failure=none
 main --purge-warp
 [[ ! -e "$WARP_DIR" && ! -e "$tx" && ! -e "$HOME/live" ]]
 main --purge-warp
+""")
+
+    def test_purge_without_image_retains_credentials_for_rebuild_and_retry(self):
+        self.shell(r"""
+docker() {
+    case "$1 $2" in
+        "info "|"container "*) return 0 ;;
+        "image ls") if [[ "$rebuilt" == yes ]]; then echo "$WARP_IMAGE"; fi ;;
+        "run "*) [[ "$*" == *"$WARP_IMAGE"* ]] && touch "$HOME/retired" ;;
+        "image rm") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+rebuilt=no
+if main --purge-warp; then exit 1; fi
+pending=("$DOCKER_DIR"/.warp-retire.*)
+[[ "$(cat "$pending/data/reg.json")" == active && ! -e "$HOME/retired" ]]
+touch "$pending/pinned"
+rebuilt=yes
+main --purge-warp
+[[ ! -e "$pending" && ! -e "$WARP_DIR" && -f "$HOME/retired" ]]
+""")
+
+    def test_retirement_resumes_between_docker_tag_and_pin_marker(self):
+        self.shell(r"""
+quarantined="$(mktemp -d "$DOCKER_DIR/.warp-retire.XXXXXXXXXX")"
+mkdir "$quarantined/data"
+echo old > "$quarantined/data/reg.json"
+tag="xray-script-warp:retire-${quarantined##*.}"
+docker() {
+    case "$1 $2" in
+        "image ls") echo "$tag" ;;
+        "run "*) [[ "$*" == *"src=$quarantined/data,"* && "$*" == *"$tag"* ]] && touch "$HOME/retired" ;;
+        "image rm") [[ "$3" == "$tag" && -f "$HOME/retired" ]] && touch "$HOME/deleted" ;;
+        *) return 1 ;;
+    esac
+}
+main --retry-warp-retirements
+[[ ! -e "$quarantined" && -f "$HOME/deleted" && "$(cat "$WARP_DIR/reg.json")" == active ]]
+""")
+
+    def test_retired_identity_needs_no_image_or_second_deletion(self):
+        self.shell(r"""
+pending="$(mktemp -d "$DOCKER_DIR/.warp-retire.XXXXXXXXXX")"
+mkdir "$pending/data"
+touch "$pending/data/reg.json" "$pending/pinned" "$pending/retired"
+docker() {
+    [[ "$1 $2" == "image ls" ]] || { touch "$HOME/unexpected"; return 1; }
+    [[ "$listed" == yes ]]
+}
+listed=no
+if main --retry-warp-retirements; then exit 1; fi
+[[ -d "$pending" ]]
+listed=yes
+main --retry-warp-retirements
+[[ ! -e "$pending" && ! -e "$HOME/unexpected" ]]
 """)
 
     def test_missing_cli_warns_after_xray_uninstall(self):
@@ -151,7 +208,7 @@ for mode in keep new; do
     touch "$tx/$mode-registration" "$tx/created" "$tx/candidate-started" "$tx/data-snapshot"
     docker() {
         case "$1" in
-            container) return 0 ;;
+            container|image) return 0 ;;
             run) [[ "$*" == *"src=$WARP_TRANSACTION_DIR/discarded/data,"* && "$*" == *'registration delete'* ]] || return 1
                  cat "$WARP_TRANSACTION_DIR/discarded/data/reg.json" >> "$HOME/deleted" ;;
             *) return 1 ;;
@@ -164,6 +221,66 @@ done
 [[ "$(cat "$HOME/deleted")" == candidate ]]
 """)
 
+    def test_ambiguous_docker_state_keeps_transaction_until_cleanup_is_confirmed(self):
+        self.shell(r"""
+mkdir "$tx"; touch "$tx/committed" "$HOME/backup"
+docker() {
+    case "$1 $2" in
+        "container ls") if [[ -e "$HOME/backup" ]]; then echo "$WARP_BACKUP_RUNNING"; fi ;;
+        "inspect "*) [[ "${!#}" == "$WARP_BACKUP_RUNNING" && -e "$HOME/backup" ]] && echo exited ;;
+        "rm -f") if [[ "$failure" != lingering ]]; then rm "$HOME/backup"; fi ;;
+        "image ls") [[ "$failure" != query ]] || return 1; echo "$WARP_BACKUP_IMAGE" ;;
+        "image rm") [[ "$failure" != remove ]] || return 1; echo "$3" >> "$HOME/images" ;;
+        *) return 1 ;;
+    esac
+}
+for failure in lingering query remove; do
+    if _warp_recover_pending_transaction; then exit 1; fi
+    [[ -e "$tx/committed" && ! -e "$HOME/images" ]]
+done
+failure=none
+_warp_recover_pending_transaction
+[[ ! -e "$tx" && "$(cat "$HOME/images")" == "$WARP_BACKUP_IMAGE" ]]
+""")
+
+    def test_only_successful_connected_status_passes_all_health_checks(self):
+        self.shell(r"""
+export WARP_STATE_DIR="$WARP_DIR" WARP_CONNECT_TIMEOUT=08
+touch "$WARP_DIR/ready"
+timeout() {
+    if [[ "$*" == *warp-cli* ]]; then
+        printf '%s\n' "$WARP_STATUS_SAMPLE"
+        return "$rc"
+    fi
+}
+export -f timeout
+export WARP_STATUS_SAMPLE rc=0
+for WARP_STATUS_SAMPLE in 'Not connected' 'Status update: Disconnected' 'Status update: Connectedness' \
+        'Unable to get connected' 'Connected' $'Status update: Connected\nNetwork: healthy'; do
+    for rc in 0 124; do
+        expected=1
+        if [[ "$rc" == 0 && ( "$WARP_STATUS_SAMPLE" == Connected || "$WARP_STATUS_SAMPLE" == 'Status update: Connected'$'\n'* ) ]]; then
+            expected=0
+        fi
+        for check in host health startup; do
+            result=0
+            case "$check" in
+                host) _warp_container_connected || result=$? ;;
+                health) bash config/cloudflare-warp/healthcheck.sh || result=$? ;;
+                startup) (
+                    source <(sed '/^prepare_state_dir$/,$d' config/cloudflare-warp/startup.sh)
+                    warp_svc_pid=$$
+                    probe_proxy_port() { :; }
+                    trap - EXIT
+                    if [[ "$expected" == 0 ]]; then wait_for_connected; else status_connected; fi
+                ) || result=$? ;;
+            esac
+            [[ "$result" == "$expected" ]] || { echo "$check $WARP_STATUS_SAMPLE $rc"; exit 1; }
+        done
+    done
+done
+""")
+
     def test_failed_retirement_is_isolated_and_retryable(self):
         self.shell(r"""
 mkdir -p "$tx/data"
@@ -173,7 +290,7 @@ docker() {
     case "$1" in
         run) [[ "$*" != *"src=$WARP_DIR,"* && "$online" == yes ]] ;;
         container|tag) return 0 ;;
-        image) [[ "$2" == rm ]] ;;
+        image) if [[ "$2" == ls ]]; then echo "xray-script-warp:retire-${pending##*.}"; fi ;;
         *) return 1 ;;
     esac
 }
@@ -236,6 +353,9 @@ docker() {
 export -f docker
 runtime_guard_expected_runtime "$SCRIPT_CONFIG" 1 1 172.17.0.2 > "$XRAY_CONFIG_PATH"
 export SOURCE="$dir"
+(runtime_guard_preflight)
+flatten_managed_outbounds "$(cat "$XRAY_CONFIG_PATH")" > "$HOME/flat"
+mv "$HOME/flat" "$XRAY_CONFIG_PATH"
 (runtime_guard_preflight)
 SOURCE="$HOME/wrong"
 if (runtime_guard_preflight); then exit 1; fi

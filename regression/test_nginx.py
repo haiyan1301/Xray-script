@@ -126,12 +126,33 @@ echo 'configure arguments: --prefix={self.prefix} --with-stream --with-stream_ss
             asset["browser_download_url"] = f"https://github.com/haiyan1301/Xray-script/releases/download/{name}/{name}.tar.gz"
         (self.root / "releases.json").write_text(json.dumps([{"draft": False, "prerelease": False, "assets": [asset]}]))
 
+    def test_staging_failure_stops_mutation_without_blocking_help_or_purge(self):
+        self.layout()
+        foreign = self.root / "manual"
+        foreign.mkdir()
+        (self.root / "bin/mktemp").unlink()
+        for op in ("--install", "--service-config", "--update"):
+            self.execute(op, status=1, TMPFILE_DIR=foreign)
+        self.assertFalse((self.root / "systemctl").exists())
+        self.assertFalse(self.users.exists())
+        self.execute("--help", TMPFILE_DIR=foreign)
+        self.execute("--purge", status=1)
+        self.assertFalse((self.root / "stopped").exists())
+        # A unit backup under systemd still works if the project is read-only.
+        tool = self.root / "bin/mktemp"
+        tool.write_text(f'#!/bin/sh\n[ "$1" != -d ] || exit 1\nexec {shutil.which("mktemp")} "$@"\n')
+        tool.chmod(0o755)
+        self.execute("--purge", TMPFILE_DIR=foreign)
+        self.assertTrue(foreign.is_dir())
+        self.assertFalse(self.prefix.exists())
+
     def test_cron_cannot_race_handler_but_inherited_lock_works(self):
         self.layout()
         self.release()
         (self.root / ".xray-script").mkdir()
         shutil.copy(ROOT / "config.json", self.root / ".xray-script")
         shutil.copytree(ROOT / "core", self.root / "core")
+        (self.root / "core/handler.sh").write_text(self.redirect("core/handler.sh"))
         result = subprocess.run(["bash", "-es"], cwd=self.root, text=True, capture_output=True,
             env=dict(HOME=str(self.root), PATH=str(self.root / "bin")), timeout=20, input=r"""
 source core/handler.sh
@@ -145,6 +166,25 @@ bash "$NGINX_PATH" --update --brotli
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.tmpfiles.exists())
+        config = self.root / ".xray-script/config.json"
+        state = json.loads(config.read_text())
+        self.assertEqual(state["nginx"]["version"], "1.29.3")
+        state["xray"]["tag"] = "SNI"
+        config.write_text(json.dumps(state))
+        self.execute("--purge", status=1)
+        self.assertTrue(self.link.exists())
+
+    def test_purge_refuses_unowned_sites_before_stopping(self):
+        self.layout()
+        path = self.prefix / "conf/sites-enabled/custom.conf"
+        path.parent.mkdir()
+        path.write_text("server {}")
+        self.execute("--purge", status=1)
+        self.assertEqual(path.read_text(), "server {}")
+        path.rename(path.with_name(".saved.conf"))
+        self.execute("--purge", status=1)
+        self.assertEqual(path.with_name(".saved.conf").read_text(), "server {}")
+        self.assertFalse((self.root / "stopped").exists())
 
     def test_purge_missing_unit_requires_known_systemd_state(self):
         self.layout(False)
@@ -213,6 +253,29 @@ bash "$NGINX_PATH" --update --brotli
         calls = (self.root / "systemctl").read_text()
         self.assertIn("restart nginx", calls)
         self.assertIn("restart xray", calls)
+
+    def test_protocol_install_defers_legacy_unit_xray_restart_until_new_json(self):
+        self.layout()
+        self.unit.write_text(self.unit.read_text().replace("UMask=0007", "UMask=0022"))
+        (self.root / ".xray-script").mkdir()
+        shutil.copy(ROOT / "config.json", self.root / ".xray-script")
+        result = subprocess.run(["bash", "-es"], cwd=self.root, text=True, capture_output=True,
+            env=dict(HOME=str(self.root), PATH=str(self.root / "bin"), ACTIVE="active", FAIL=""), timeout=20,
+            input=r"""
+exec {lock}>"$HOME/.xray-script/config.json.operation.lock"
+flock -n "$lock"
+exec {writes}>>"$HOME/digests"
+export _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="$lock" _XRAY_INSTALL_DIGEST_FD="$writes"
+export _XRAY_INSTALL_EXPECTED_RUNTIME=absent
+digest="$(sha256sum < "$HOME/.xray-script/config.json")"
+export _XRAY_INSTALL_EXPECTED_SCRIPT="${digest%% *}"
+bash service/nginx.sh --service-config
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / "systemctl").read_text()
+        self.assertIn("restart nginx", calls)
+        self.assertNotIn("restart xray", calls)
+        self.assertFalse((self.prefix / ".xray-script-service-pending").exists())
 
     def test_release_errors_have_diagnostics(self):
         (self.root / "releases.json").write_text("[]")

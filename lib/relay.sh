@@ -242,29 +242,44 @@ function normalize_and_validate_relay_state() {
     SCRIPT_CONFIG="$(printf '%s\n' "${normalized}" | jq --argjson domains "${domains}" '.xray.relay.domains = $domains')" || return 1
 }
 
-# Newer Xray builds have removed settings.servers and settings.vnext.
-# Keep the saved import format stable. Convert only generated single-server
-# outbounds, never arbitrary runtime JSON or the legacy drift comparison.
+# Only an explicit removal diagnostic warrants changing the schema. Other
+# probe failures are handled by validation of the complete configuration.
+function xray_requires_flat_outbounds() {
+    local probe
+    [[ -x "${XRAY_BIN_PATH:-}" ]] || return 1
+    probe="$("${XRAY_BIN_PATH}" run -test -format json -config stdin: 2>&1 \
+        <<<'{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":40001}]}}]}')" && return 1
+    [[ "${probe}" == *'settings.servers'* ]]
+}
+
+# The saved import format stays stable. Never discard additional peers or
+# users, or convert an unrelated outbound during a core upgrade.
+function flatten_managed_outbounds() {
+    jq -ce '
+        def single:
+            if type == "array" and length == 1 and (.[0] | type == "object")
+            then .[0] else error("expected one managed outbound peer or user") end;
+        def flatten:
+            if (.settings.vnext? // .settings.servers?) == null then .
+            elif (.settings | keys) == ["vnext"] or (.settings | keys) == ["servers"] then
+                .settings |= ((.vnext // .servers) | single |
+                    if has("users") then del(.users) + (.users | single) else . end)
+            else error("unexpected managed outbound settings") end;
+        if has("outbounds") then
+            .outbounds |= map(
+                if (.tag == "warp" and .protocol == "socks") or
+                    ((.tag // "") | startswith("xray-script-relay-"))
+                then flatten else . end)
+        else flatten end
+    ' <<<"$1"
+}
+
 function render_managed_outbound() {
-    local outbound="$1" probe
-    if [[ "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 && -x "${XRAY_BIN_PATH:-}" ]] &&
-        ! probe="$("${XRAY_BIN_PATH}" run -test -format json -config stdin: 2>&1 \
-            <<<'{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":40001}]}}]}')"; then
-        # Only an explicit removal diagnostic warrants changing the schema.
-        # Otherwise let the normal full-config check validate the original.
-        if [[ "${probe}" != *'settings.servers'* ]]; then
-            printf '%s\n' "${outbound}"
-            return
-        fi
-        jq -ce '
-            if .settings.vnext then .settings = .settings.vnext[0]
-            elif .settings.servers then .settings = .settings.servers[0]
-            else . end |
-            if .settings.users then .settings |= (del(.users) + .users[0]) else . end
-        ' <<<"${outbound}"
-        return
+    if [[ "${_XRAY_RUNTIME_GUARD_DRY_RUN:-0}" != 1 ]] && xray_requires_flat_outbounds; then
+        flatten_managed_outbounds "$1"
+    else
+        printf '%s\n' "$1"
     fi
-    printf '%s\n' "${outbound}"
 }
 
 function relay_build_outbound() {

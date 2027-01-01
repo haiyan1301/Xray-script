@@ -34,12 +34,6 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:~/bin:/snap/bin
 export PATH
 
-# 注册退出与终止信号清理，避免 Ctrl-C / 断线导致临时 swap 与构建目录泄漏
-trap egress EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 # 定义颜色代码，用于在终端输出带颜色的信息
 readonly RED='\033[31m'    # 红色
 readonly GREEN='\033[32m'  # 绿色
@@ -60,7 +54,7 @@ readonly PROJECT_ROOT="$(cd -P -- "${CUR_DIR}/.." && pwd -P)" # 项目根目录
 # 定义项目中各个重要目录与配置文件的路径
 readonly SCRIPT_CONFIG_DIR="${HOME}/.xray-script"              # 主配置文件目录
 readonly I18N_DIR="${PROJECT_ROOT}/i18n"                       # 国际化文件目录
-readonly SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_DIR}/config.json" # 脚本主要配置文件路径
+readonly SCRIPT_CONFIG_PATH="${SCRIPT_CONFIG_PATH_OVERRIDE:-${SCRIPT_CONFIG_DIR}/config.json}"
 
 # 复用统一的子库（i18n 取值 / 日志 / 系统探测）。它们只定义函数，不定义颜色、
 # PATH 等常量，因此不与本脚本自己的 readonly 定义冲突。
@@ -73,9 +67,9 @@ source "${PROJECT_ROOT}/lib/transaction.sh"
 source "${PROJECT_ROOT}/lib/nginx.sh"
 source "${PROJECT_ROOT}/lib/runtime-guard.sh" || exit 1
 
-# 创建一个唯一的临时目录用于编译工作，并在脚本退出时清理
-# 如果创建失败则退出脚本
-readonly TMPFILE_DIR="$(mktemp -d -p "${PROJECT_ROOT}" -t nginxtemp.XXXXXXXX)" || exit 1
+# Never inherit a cleanup target. Help, delegated actions and purge need no
+# build directory, including when this checkout is read-only.
+TMPFILE_DIR=''
 
 # 定义 Nginx 和其日志的安装/存储路径
 readonly NGINX_PATH="/usr/local/nginx"   # Nginx 安装主目录
@@ -101,13 +95,18 @@ declare NGINX_SOURCE_VERSION='' NGINX_BORINGSSL_REV='' NGINX_BROTLI_REV='' NGINX
 # =============================================================================
 function egress() {
     trap - EXIT HUP INT TERM
-    [[ -n "${TMPFILE_DIR:-}" ]] || return 0
+    [[ "${TMPFILE_DIR:-}" == "${PROJECT_ROOT}"/nginxtemp.???????? &&
+        -d "${TMPFILE_DIR}" && ! -L "${TMPFILE_DIR}" ]] || return 0
     # 如果 swap 文件存在，则关闭 swap
     [[ -e "${TMPFILE_DIR}/swap" ]] && swapoff "${TMPFILE_DIR}/swap" 2>/dev/null || true
     # 删除临时工作目录
     rm -rf -- "${TMPFILE_DIR}"
 }
 
+trap egress EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # print_info / print_warn / print_error 由 lib/log.sh 统一提供。
 # cmd_exists / _os / _os_full / _os_ver 由 lib/system.sh 统一提供。
@@ -325,7 +324,7 @@ function swap_on() {
     local mem=${1}                # 获取请求的 swap 大小 (MB)
     if [[ ${mem} -ne '0' ]]; then # 如果大小不为 0
         # 使用 dd 创建 swap 文件
-        if dd if=/dev/zero of="${TMPFILE_DIR}/swap" bs=1M count=${mem} 2>&1; then
+        if dd if=/dev/zero of="${TMPFILE_DIR}/swap" bs=1M count="${mem}" 2>&1; then
             chmod 0600 "${TMPFILE_DIR}/swap" # 设置文件权限
             mkswap "${TMPFILE_DIR}/swap"     # 格式化为 swap
             swapon "${TMPFILE_DIR}/swap"     # 启用 swap
@@ -1062,13 +1061,23 @@ function source_update() {
 function purge_nginx() {
     local unit=/etc/systemd/system/nginx.service
     local wants=/etc/systemd/system/multi-user.target.wants/nginx.service
-    local load_state active_state saved_unit=''
+    local load_state active_state saved_unit='' site
+    # A managed master can also serve an administrator's sites. Verify them
+    # before stopping the service or removing the installation prefix.
+    for site in "${NGINX_PATH}"/conf/sites-{available,enabled}/{*,.[!.]*,..?*}; do
+        [[ -e "${site}" || -L "${site}" ]] || continue
+        if [[ ! -f "${site}" ]] ||
+            { [[ -L "${site}" ]] && [[ "$(readlink -f -- "${site}")" != "${NGINX_PATH}/conf/sites-available/${site##*/}" ]]; } ||
+            ! nginx_site_has_marker "${site}"; then
+            log_error "$(t '.nginx.ownership_conflict') ${site}" >&2
+            return 1
+        fi
+    done
     print_info "$(t '.nginx.purge.start_purge')"
     if [[ -f "${unit}" ]]; then
-        systemctl stop nginx || return 1
-        systemctl disable nginx || return 1
         saved_unit="$(mktemp "${unit%/*}/.nginx-unit.XXXXXX")" || return 1
-        if ! mv -fT -- "${unit}" "${saved_unit}"; then
+        if ! systemctl stop nginx || ! systemctl disable nginx ||
+            ! mv -fT -- "${unit}" "${saved_unit}"; then
             rm -f -- "${saved_unit}"
             return 1
         fi
@@ -1211,6 +1220,12 @@ EOF
     # supplementary group，并恢复此前因目录/权限问题进入 failed 的服务。
     for service in nginx xray; do
         [[ -d "${NGINX_PENDING_DIR}/${service}" && ! -L "${NGINX_PENDING_DIR}/${service}" ]] || continue
+        # A node install activates Xray after generating and testing its new
+        # config. Restarting it here would load the stale or deleted JSON.
+        if [[ "${service}" == xray ]] && runtime_guard_is_install_step; then
+            rmdir -- "${NGINX_PENDING_DIR}/${service}" || return 1
+            continue
+        fi
         # Do not reactivate a service stopped by the administrator between retries.
         state="$(systemctl show -p ActiveState --value "${service}.service")" || return 1
         case "${state}" in
@@ -1313,6 +1328,28 @@ function main() {
         runtime_guard_acquire_lock || return 1
     fi
 
+    # Cron and direct invocations must use the same protocol guard, version
+    # write and purge cleanup as the menu. The handler calls back with the
+    # verified lock descriptor, so only the outer invocation delegates.
+    if [[ ( "${action}" == update || "${action}" == purge ) && -f "${SCRIPT_CONFIG_PATH}" &&
+        "${_XRAY_RUNTIME_GUARD_LOCK_INHERITED:-0}" != 1 && -f "${PROJECT_ROOT}/core/handler.sh" ]]; then
+        local -a options=()
+        [[ "${IS_PREBUILT}" != Y || "${action}" != update ]] || options+=(--prebuilt)
+        _XRAY_RUNTIME_GUARD_INHERITED_LOCK_FD="${_XRAY_RUNTIME_GUARD_LOCK_FD}" \
+            bash "${PROJECT_ROOT}/core/handler.sh" "--nginx-${action}" "${options[@]}"
+        return $?
+    fi
+
+    # Check mktemp itself. A declaration with command substitution would hide
+    # its failure and make service-file staging resolve to the filesystem root.
+    case "${action}" in
+    install|update|service-config)
+        if [[ -z "${TMPFILE_DIR}" ]]; then
+            TMPFILE_DIR="$(mktemp -d -- "${PROJECT_ROOT}/nginxtemp.XXXXXXXX")" || return 1
+            [[ -n "${TMPFILE_DIR}" && -d "${TMPFILE_DIR}" ]] || return 1
+        fi
+        ;;
+    esac
     # 根据解析出的 action 执行相应的操作。
     # 系统版本检查只挡编译/安装：--help、--purge、--service-config 在不被支持的
     # 系统上仍应可用，否则用户连卸载旧 Nginx 都做不到。
